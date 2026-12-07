@@ -14,6 +14,8 @@ function show(e: IExpression): string {
       return `(${show(e.condition)} ? ${show(e.success)} : ${show(e.failure)})`;
     case "call":
       return `${e.name}(${e.arguments.map(show).join(", ")})`;
+    case "element":
+      return `${e.name}[${show(e.index)}]`;
   }
 }
 
@@ -254,17 +256,19 @@ describe("parser: scripts", () => {
     const [first, second] = script.declarations;
     assert.equal(first.type, "for");
     if (first.type === "for" && second.type === "for") {
-      assert.equal(first.assignables[0].type, "type");
-      assert.equal(show(first.assignables[1]), "lt(a, 10)");
+      assert.equal(first.assignables[0]?.type, "type");
+      assert.equal(show(first.assignables[1] as IExpression), "lt(a, 10)");
       assert.equal(show(first.assignables[2] as IExpression), "increment_post(a)");
       assert.deepEqual(first.declarations, [
         { type: "keyword", keyword: "break", expression: null },
         { type: "keyword", keyword: "continue", expression: null },
       ]);
-      assert.equal(second.assignables[0].type, "assign");
+      assert.equal(second.assignables[0]?.type, "assign");
       assert.equal(second.declarations.length, 1);
     }
-    assert.throws(() => parseCode("f32(1) () { for (;;) {} }"), /expected an expression/);
+    const [empty] = parseCode("f32(1) () { for (;;) {} }").declarations;
+    assert.deepEqual(empty, { type: "for", assignables: [null, null, null], declarations: [] });
+    assert.throws(() => parseCode("f32(1) () { for (;) {} }"), /expected/);
   });
 
   it("parses returns with and without a value", () => {
@@ -324,5 +328,55 @@ describe("parser: scripts", () => {
     assert.equal(script.inputs[1].name, "right");
     assert.deepEqual(script.inputs[1].dimensions, [5, 2, 3]);
     assert.equal(script.declarations.length, 7);
+  });
+});
+
+describe("parser: arrays, swizzles and while loops", () => {
+  it("parses while loops as for loops without initialization nor step", () => {
+    const [loop] = parseCode("f32(1) () { while (a < 3) a++; }").declarations;
+    assert.equal(loop.type, "for");
+    if (loop.type === "for") {
+      assert.equal(loop.assignables[0], null);
+      assert.equal(show(loop.assignables[1] as IExpression), "lt(a, 3)");
+      assert.equal(loop.assignables[2], null);
+      assert.equal(loop.declarations.length, 1);
+    }
+    assert.throws(() => parseCode("f32(1) () { while a < 3 {} }"), /expected "\("/);
+  });
+
+  it("parses array declarations, with or without items", () => {
+    const [empty, filled] = parseCode("f32(1) () { f32 a[4]; vec2 b[3] = {vec2(1.0), vec2(2.0)}; }").declarations;
+    assert.ok(empty.type === "type" && empty.size === 4 && empty.items?.length === 0 && empty.assign.name === "a");
+    assert.ok(filled.type === "type" && filled.size === 3 && filled.primitive === "vec2<f32>");
+    if (filled.type === "type") {
+      assert.deepEqual(filled.items?.map(show), ["vec2(1.0)", "vec2(2.0)"]);
+    }
+    assert.throws(() => parseCode("f32(1) () { f32 a[0]; }"), /Invalid array size 0/);
+    assert.throws(() => parseCode("f32(1) () { f32 a[1] = {1.0, 2.0}; }"), /Array "a" has 1 items, got 2/);
+    assert.throws(() => parseCode("f32(1) () { f32 a[n]; }"), /expected an array size/);
+  });
+
+  it("parses array items, read and assigned", () => {
+    assert.equal(expr("a[i + 1]"), "a[plus(i, 1)]");
+    assert.equal(expr("a[0].y"), "a#y[0]");
+    const [assign, compound] = parseCode("f32(1) () { a[2] = 1.0; a[i].x += 2.0; }").declarations;
+    assert.ok(assign.type === "assign" && assign.name === "a" && assign.index && show(assign.index) === "2");
+    assert.ok(compound.type === "assign" && compound.name === "a#x" && compound.operator === "+=");
+  });
+
+  it("parses swizzles as xyzw letters", () => {
+    assert.equal(expr("v.xy"), "v#xy");
+    assert.equal(expr("v.bgr"), "v#zyx");
+    assert.equal(expr("v.stpq"), "v#xyzw");
+    assert.equal(expr("@a.coords.yx"), "@a.coords#yx");
+    assert.equal(expr("v.i1"), "v#i1");
+    const [assign] = parseCode("f32(1) () { v.zx = w; }").declarations;
+    assert.ok(assign.type === "assign" && assign.name === "v#zx");
+    assert.throws(() => parseExpression("v.xyzwx"), /a swizzle/);
+    assert.throws(() => parseExpression("v.xr"), /a swizzle/);
+  });
+
+  it("reserves while", () => {
+    assert.throws(() => parseCode("f32(1) () { f32 while = 1.0; }"), /expected a variable name/);
   });
 });

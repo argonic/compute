@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import Compute from "../src/compute";
+import Compute from "../src";
 import { clampIndex, constructorOf, getCoord, getCoords, getIndex, grid, ones, tensor } from "../src/tensor";
 
 describe("tensor", () => {

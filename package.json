@@ -1,6 +1,6 @@
 {
   "name": "compute.js",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Accelerated lightweight tensor computation",
   "repository": {
     "type": "git",
@@ -12,6 +12,13 @@
   "main": "./build/compute.js",
   "module": "./build/compute.mjs",
   "types": "./build/compute.d.ts",
+  "typesVersions": {
+    "*": {
+      "lite": [
+        "./build/lite.d.ts"
+      ]
+    }
+  },
   "unpkg": "./build/compute.min.js",
   "jsdelivr": "./build/compute.min.js",
   "sideEffects": false,
@@ -26,6 +33,17 @@
         "default": "./build/compute.js"
       },
       "default": "./build/compute.mjs"
+    },
+    "./lite": {
+      "import": {
+        "types": "./build/lite.d.mts",
+        "default": "./build/lite.mjs"
+      },
+      "require": {
+        "types": "./build/lite.d.ts",
+        "default": "./build/lite.js"
+      },
+      "default": "./build/lite.mjs"
     },
     "./package.json": "./package.json"
   },

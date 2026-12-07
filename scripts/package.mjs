@@ -6,6 +6,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import vm from "node:vm";
 
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
 const pkg = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
@@ -15,7 +16,8 @@ const run = (cmd, args, options = {}) => execFileSync(cmd, args, { encoding: "ut
 const [packed] = JSON.parse(run("npm", ["pack", "--dry-run", "--json", "--ignore-scripts"], { cwd: root }));
 const files = packed.files.map((f) => f.path).sort();
 for (const file of ["package.json", "README.md", "build/compute.js", "build/compute.mjs", "build/compute.min.js",
-  "build/compute.d.ts", "build/compute.d.mts", "build/compute.js.map", "build/compute.d.ts.map", "src/compute.ts"]) {
+  "build/compute.d.ts", "build/compute.d.mts", "build/compute.js.map", "build/compute.d.ts.map", "src/compute.ts",
+  "build/lite.js", "build/lite.mjs", "build/lite.min.js", "build/lite.d.ts", "build/lite.d.mts", "build/lite.js.map"]) {
   assert.ok(files.includes(file), `${file} is published`);
 }
 for (const file of files) {
@@ -36,15 +38,26 @@ try {
     const Compute = require("${pkg.name}");
     if (typeof Compute !== "function" || Compute.default !== Compute || Compute.Compute !== Compute) throw new Error("bad CJS exports");
     if (typeof Compute.logShaderSourceAndInfoLog !== "function") throw new Error("missing named export");
-    ${program}`);
+    ${program}
+    {
+      const Compute = require("${pkg.name}/lite");
+      if (typeof Compute !== "function" || Compute.default !== Compute) throw new Error("bad lite CJS exports");
+      ${program}
+    }`);
   fs.writeFileSync(path.join(dir, "esm.mjs"), `
     import Compute, { Compute as Named, logShaderSourceAndInfoLog } from "${pkg.name}";
     if (Named !== Compute || typeof logShaderSourceAndInfoLog !== "function") throw new Error("bad ESM exports");
-    ${program}`);
+    ${program}
+    {
+      const { default: Compute, Tensor } = await import("${pkg.name}/lite");
+      if (typeof Tensor !== "function") throw new Error("bad lite ESM exports");
+      ${program}
+    }`);
   run(process.execPath, ["cjs.cjs"], { cwd: dir });
   console.log("ok - require() gets the class (and .default)");
   run(process.execPath, ["esm.mjs"], { cwd: dir });
   console.log("ok - import gets the default and named exports");
+  console.log("ok - compute.js/lite resolves through require() and import");
 
   // 3. TypeScript consumers
   const usage = `
@@ -54,8 +67,10 @@ try {
     const out: TypedArray = c.run({ runtime: "cpu" });
     // @ts-expect-error unknown runtime
     c.run({ runtime: "quantum" });
-    export { meta, out };`;
-  const header = `import Compute, { TensorMetadata, TypedArray } from "${pkg.name}";`;
+    const kept: Tensor = new Lite().output(Float32Array, [2]).run({ runtime: "cpu", keep: true });
+    const lite: Promise<TypedArray> = new Lite().input("x", kept).runAsync();
+    export { meta, out, lite };`;
+  const header = `import Compute, { TensorMetadata, TypedArray } from "${pkg.name}";\nimport Lite, { Tensor } from "${pkg.name}/lite";`;
   fs.writeFileSync(path.join(dir, "esm.mts"), `${header}\n${usage}`);
   fs.writeFileSync(path.join(dir, "cjs.cts"), `${header}\n${usage}`);
   fs.writeFileSync(path.join(dir, "bundler.ts"), `${header}\n${usage}`);
@@ -79,9 +94,20 @@ try {
   const dts = fs.readFileSync(path.join(root, "build", "compute.d.ts"), "utf8");
   assert.ok(!/\bimport\b/.test(dts.replace(/\/\*[\s\S]*?\*\//g, "")), "compute.d.ts imports nothing");
   assert.ok(dts.includes("//# sourceMappingURL=compute.d.ts.map"));
+  assert.ok(fs.readFileSync(path.join(root, "build", "lite.d.ts"), "utf8").includes("//# sourceMappingURL=lite.d.ts.map"));
+
+  // 5. The browser bundles define the global Compute, as plain scripts
+  for (const file of ["compute.min.js", "lite.min.js"]) {
+    const code = fs.readFileSync(path.join(root, "build", file), "utf8");
+    const context = vm.createContext({});
+    vm.runInContext(code, context);
+    const out = vm.runInContext(`Compute.transpile("i16[3] () { return thread * 7; }").run({ runtime: "cpu", safe: false }).join()`, context);
+    assert.equal(out, "0,7,14", file);
+    console.log(`ok - ${file} defines Compute (${(code.length / 1024).toFixed(1)} kB)`);
+  }
 } finally {
   fs.rmSync(dir, { recursive: true, force: true });
 }
 
-// 5. The browser bundle on a real GPU
+// 6. The browser bundle on a real GPU
 execFileSync(process.execPath, [path.join(root, "scripts", "browser.mjs"), "--build"], { stdio: "inherit" });

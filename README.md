@@ -14,6 +14,7 @@ Made with ❤️ by Zakaria Chabihi [![Build Status](https://img.shields.io/badg
 1. [Get started](#get-started)
 1. [Example](#example)
 1. [Input interpolates](#input-interpolates)
+1. [Backends, chaining and profiles](#backends-chaining-and-profiles)
 1. [Using the transpiler](#using-the-transpiler)
 1. [Methods](#methods)
 1. [Tensor metadata](#tensor-metadata)
@@ -30,20 +31,26 @@ Tensors are multidimensional vector spaces that maps in a (multi-)linear manner 
 
 ## Features
 - Zero dependency codebase, typed for TypeScript
-- Lightweight: about 39 kB minified, 15 kB gzipped
-- Transpile one program to both a WebGL shader and a CPU function
+- Lightweight: about 76 kB minified, 28 kB gzipped with every backend; `compute.js/lite` (no WebGPU, no CPU workers)
+  is 62 kB minified, 23 kB gzipped
+- Four backends: WebGPU, WebGL 2, WebGL 1 and the CPU (on several threads through web workers or `worker_threads`)
+- Transpile one program to GLSL (WebGL 1 and 2), WGSL (WebGPU) and a JavaScript kernel
+- Chain computations on the GPU: an output kept as a `Tensor` feeds other instances without leaving the GPU
+- Asynchronous runs (`runAsync`) that do not block on the GPU or on the CPU
+- Shaders compiled once and shared by every instance, failures included
+- Profiles: what ran, why, and how long each step took
+- GPU in Node.js through headless-gl and the `webgpu` package
 - Compute tensor's metadata
-- Parallelize output computations on GPU
-- Efficient input compaction (4 int8 or 2 int16 per texel)
-- Fallback to CPU computation, in Node.js too
-- GPU kernel precompilation
+- Efficient packing: 4 int8 or 2 int16 per texel or word, inputs and outputs alike
 - Smartly fallback to CPU if data size threshold is faster on CPU
-- Expose current tensor value both on CPU and GPU backends
-- Expose helper accessors both on CPU and GPU backends
-- Runs in web workers through `OffscreenCanvas`
+- Expose current tensor value and helper accessors on every backend
+- Runs in web workers through `OffscreenCanvas`, and under a strict Content Security Policy (no eval needed)
 
 ## How does it work
-Compute.js parallelize the work on gpu according the expected output shape: one fragment (pixel) per output item.
+Compute.js parallelize the work on gpu according the expected output shape. On WebGL each fragment (pixel) of the output
+texture holds 4 bytes of the output: one float or 32 bit integer, 2 int16 or 4 int8. On WebGPU a compute shader writes
+the output's words in a storage buffer. Inputs are uploaded the same way, as the little-endian bytes of their typed
+arrays (big-endian machines swap the bytes of each item on the way in and out).
 
 A `thread` variable is exposed on both CPU and GPU compute programs, which refers to the current output index which is within `0` and `output.length - 1`.
 
@@ -70,8 +77,38 @@ or load the browser build, which defines the `Compute` global
 | `build/compute.js` | CommonJS (`require`) |
 | `build/compute.min.js` | Browser global `Compute` |
 | `build/compute.d.ts`, `build/compute.d.mts` | Typings (CommonJS, ES module) |
+| `build/lite.mjs`, `build/lite.js`, `build/lite.min.js`, `build/lite.d.ts`, `build/lite.d.mts` | The same for `compute.js/lite` |
 
 Every file ships with its source map.
+
+### Lite build
+`compute.js/lite` has the same API without WebGPU and the CPU workers: WebGL 2, WebGL and the CPU on the calling thread.
+It is about a fifth smaller.
+```typescript
+import Compute from "compute.js/lite";
+```
+```html
+<script src="https://unpkg.com/compute.js/build/lite.min.js"></script>
+```
+`runAsync` skips WebGPU (the profile says why) and the `threads` option is ignored; `backend: "webgpu"` and
+`Compute.configure({ webgpu })` throw.
+
+### GPU in Node.js
+Node.js has no GPU of its own: give Compute.js headless-gl (WebGL 1) and the `webgpu` package (Dawn), which are optional
+and installed separately. Without them the CPU runs everything.
+```
+$ npm install gl webgpu
+```
+```typescript
+import Compute from "compute.js";
+import gl from "gl";
+import { create, globals } from "webgpu";
+
+Object.assign(globalThis, globals);
+Compute.configure({ webgl: gl, webgpu: create([]) });
+// ...
+Compute.release(); // frees the contexts, the device and the workers
+```
 
 ## Get started
 Construct a Compute instance
@@ -140,8 +177,45 @@ Vectors have the components `x`, `y`, `z`, `w`, `i`, `i1`, `i2` and `i3`, one pe
 an input are clamped to its edges, on the GPU and on the CPU alike: `$NAME` on a thread beyond the input reads its last
 item, `$NAME__access_coords` clamps each coordinate into its dimension.
 
+## Backends, chaining and profiles
+`run()` uses WebGL 2, else WebGL 1, else the CPU. `runAsync()` resolves with the output without blocking: it tries
+WebGPU first for programs that have WGSL (transpiled programs, or WGSL given with `wgsl()`), then WebGL (WebGL 2 reads
+through a pixel buffer and a fence), and runs transpiled programs on several CPU threads. The `backend` option forces one
+GPU backend: `"webgpu"`, `"webgl2"` or `"webgl"`.
+```typescript
+// averages each pixel with the ones above and below it (coords.x is the row)
+const blur = Compute.transpile(`f32[1024, 1024] (f32[1024, 1024] image) {
+    ivec2 c = @image.coords;
+    return (@image.access_coords(c - ivec2(1, 0)) + @image + @image.access_coords(c + ivec2(1, 0))) / 3.0;
+}`);
+const output = await blur.input("image", pixels).runAsync();
+const cpu = await blur.runAsync({ runtime: "cpu", threads: 4 }); // 4 workers
+```
+### Chaining on the GPU
+`keep: true` returns a `Tensor` that stays where it was computed: a WebGL texture, a WebGPU buffer or a CPU array. Given as
+an input, it feeds the next instance directly, and the `fastest` runtime then picks the GPU.
+```typescript
+const a = Compute.transpile("f32[4096] (f32[4096] x) { return @x * 2.0; }").input("x", data);
+const b = Compute.transpile("f32[4096] (f32[4096] y) { return sqrt(@y); }");
+const tensor = await a.runAsync({ keep: true }); // stays on the GPU
+const result = await b.input("y", tensor).runAsync();
+tensor.destroy(); // frees the GPU memory now (garbage collection frees it otherwise)
+```
+`tensor.read()` (WebGL and CPU tensors) and `tensor.readAsync()` (every tensor) return its values. A tensor of another
+backend is read back and uploaded again.
+### Profiles
+`instance.profile` tells how the last run went:
+```typescript
+blur.run({ threshold: 1024 });
+blur.profile;
+// { runtime: "gpu", backend: "webgl2", reason: 'input "image" has 4194304 bytes, over the threshold of 1024',
+//   compile: 0, upload: 3.1, run: 0.2, read: 12.4, total: 15.9, threads: 1 }
+```
+`reason` gives the fallbacks too: `'runtime "fallback"; the GPU failed (WebGL is not available)'`. Durations are in
+milliseconds; `compile` is 0 when the shader came from the cache shared by every instance.
+
 ## Using the transpiler
-Compute.js ships with a lightweight transpile-only code parser which returns a `Compute` instance with both CPU/GPU code and input/output shapes configured
+Compute.js ships with a lightweight transpile-only code parser which returns a `Compute` instance with its GLSL, WGSL and CPU kernel and input/output shapes configured
 ```typescript
 const instance = Compute.transpile(`
 f32(3) (f32(3) input) {
@@ -169,27 +243,33 @@ integer variables are truncated, and loops stop after 8388608 iterations.
 ### Using interpolates
 Compute.js adopts a different sugar syntax on its transpiler, to refer to an interpolate simply remplace the `$` with an `@` and `__` with a `.` such as `$name__coords` will become `@name.coords`. Interpolates are usable in functions too.
 ### Supported primitives
-| Primitive | Equivalent | WebGL |
-|-----|----|----|
-| f32 (or `float`) | Float32 | float |
-| i32 (or `int`) | Int32 | int |
-| i16 | Int16 | int |
-| i8 | Int8 | int |
-| u32 | Uint32 | int |
-| u16 | Uint16 | int |
-| u8 | Uint8 | int |
-| bool | Boolean | bool |
-| vecN\<f32\> (or `vecN`) | VecN | vecN |
-| vecN\<iN\> (or `ivecN`) | VecN | ivecN |
+| Primitive | Equivalent | WebGL | WebGPU |
+|-----|----|----|----|
+| f32 (or `float`) | Float32 | float | f32 |
+| i32 (or `int`) | Int32 | int | i32 |
+| i16 | Int16 | int | i32 |
+| i8 | Int8 | int | i32 |
+| u32 | Uint32 | int | i32 |
+| u16 | Uint16 | int | i32 |
+| u8 | Uint8 | int | i32 |
+| bool | Boolean | bool | bool |
+| vecN\<f32\> (or `vecN`) | VecN | vecN | vecN\<f32\> |
+| vecN\<iN\> (or `ivecN`) | VecN | ivecN | vecN\<i32\> |
 
 `N` goes from 1 to 8; `vec1` and `vec5` to `vec8` are structs on the GPU, where only their components can be computed.
 Vector components are read and written with `.x` (or `#x`), and `.r`, `.g`, `.b`, `.a`, `.s`, `.t`, `.p`, `.q` for the
-first four.
+first four. Swizzles of 2 to 4 of these read several components at once (`v.zyx`, `c.rg`, repeats allowed) and write
+them (`v.xy = vec2(1.0, 2.0);`, `v.zx += 1.0;`, no repeats), on `vec2` to `vec4` and `ivec2` to `ivec4`.
+
+Arrays of a fixed size hold scalars or vectors: `f32 weights[4] = {0.1, 0.2, 0.3, 0.4};` (missing items are zeros),
+`vec2 points[3];`. Their items are read and written with an index expression, `weights[i] += 1.0;`, clamped into the
+array as input reads are; an array is read item by item only (no copies or comparisons of whole arrays).
 ### Supported functions
 Compute.js transpiler support the following funcions:
-`not`, `length`, `normalize`, `distance`, `dot`, `pow`, `exp`, `exp2`, `log`, `log2`, `sqrt`, `floor`, `ceil`, `fract`, `abs`, `sign`, `min`, `max`, `clamp`, `mix`, `step`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `color`, `mult`, `div`, `mod`, `plus`, `minus`, `lt`, `lte`, `gt`, `gte`, `eq`, `neq`, `and`, `or`, `float`, `int`, `bool` in addition to `vecN` and `ivecN` constructors and your own functions.
+`not`, `length`, `normalize`, `distance`, `dot`, `cross`, `reflect`, `pow`, `exp`, `exp2`, `log`, `log2`, `sqrt`, `inversesqrt`, `floor`, `ceil`, `fract`, `round`, `trunc`, `abs`, `sign`, `min`, `max`, `clamp`, `mix`, `step`, `smoothstep`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan` (`atan(y, x)` too), `radians`, `degrees`, `color`, `mult`, `div`, `mod`, `plus`, `minus`, `lt`, `lte`, `gt`, `gte`, `eq`, `neq`, `and`, `or`, `float`, `int`, `bool` in addition to `vecN` and `ivecN` constructors and your own functions.
 
-`color(vec4)` reads the float whose 4 bytes are the given normalized color.
+`color(vec4)` reads the float whose 4 bytes are the given normalized color. `round` rounds halves up (`floor(x + 0.5)`)
+on every backend.
 ### Supported expressions
 Compute.js transpiler support the following expressions, from the lowest precedence to the highest:
 - Ternary operator `a ? b : c`
@@ -204,18 +284,22 @@ Compute.js transpiler support the following expressions, from the lowest precede
 Integers mixed with floats are converted to floats, as in JavaScript (the GLSL code gets the conversions it needs).
 ### Supported declarations
 Compute.js transpiler support the following declarations:
-- Variables, with or without a value: `f32 a = 1.0;`, `vec3 v;`
-- Assignments: `=`, `+=`, `-=`, `*=`, `/=` and `%=`
-- For loops
+- Variables, with or without a value: `f32 a = 1.0;`, `vec3 v;`, and arrays: `i32 counts[8];`
+- Assignments: `=`, `+=`, `-=`, `*=`, `/=` and `%=`, to variables, components, swizzles and array items
+- For loops (each part optional: `for (;;)`) and `while` loops
 - Conditions with `else if` and `else` (braces are optional around a single statement)
 - Break, continue and return statements
 - `//` and `/* */` comments
 ### Not supported yet
 Compute.js transpiler support a subset of the GLSL syntax, yet it doesn't support:
-- Other builtin functions
-- Arrays and structs
-- Swizzles of several components (`v.xy`)
-- `while` loops
+- Other builtin functions (matrices, derivatives, textures)
+- Structs, matrices and arrays of arrays
+- Swizzles of swizzles (`v.xy.x`) and swizzles of `vec5` to `vec8`
+- `do ... while` loops and `switch`
+
+The CPU kernel of a transpiled program is generated JavaScript, compiled with `new Function`. Where eval is forbidden
+(a Content Security Policy without `'unsafe-eval'`), the same kernel is built from closures instead: it gives the same
+results, more slowly, on the calling thread (the workers need eval too).
 
 ### Fully featured example
 ```c
@@ -254,15 +338,16 @@ ____
 
 Defines a input named `input` with a type `TypedArrayConstructor` with a shape of `shape`.
 
-If `type` is a `TypedArray` then its data will be uploaded otherwise it will be used to define the tensor type.
+If `type` is a `TypedArray` or a `Tensor` then its data will be uploaded (a GPU tensor of the backend that runs is used in
+place) otherwise it will be used to define the tensor type.
 
 If `shape` is a `number` it will be used to infer tensor's dimensions otherwise it shape dimensions will be uploaded to the shader.
 
-When the shape is missing it is the declared one; else `[1, ..., data.length]` when only a rank was declared; else the
+When the shape is missing it is the declared one; else a Tensor's own; else `[1, ..., data.length]` when only a rank was declared; else the
 output's shape when the data has the output's length; else `[data.length]`. Data shorter than its shape is refused.
 
 * `name`: input name: letters, digits and single underscores, starting with a letter (it is used in GLSL names).
-* `type`: a typed array or a typed array constructor (`Float32Array`, `Int8Array`, `Uint8Array`, `Int16Array`, `Uint16Array`, `Int32Array` or `Uint32Array`).
+* `type`: a typed array, a `Tensor` or a typed array constructor (`Float32Array`, `Int8Array`, `Uint8Array`, `Int16Array`, `Uint16Array`, `Int32Array` or `Uint32Array`).
 * `shape`: a 1D array of dimensions shapes (up to 8 dimensions)
 
 `return`: *this* object.
@@ -307,6 +392,16 @@ This shader must return a `float` if you were expecting a Float32Array output an
 
 `return`: *this* object.
 
+### `Compute.prototype.wgsl`
+____
+#### `Compute.prototype.wgsl(syntax: string): Compute;`
+
+Defines the WebGPU compute code of the current thread, the body of `fn user_code(thread: i32) -> f32` (`-> i32` for
+integer outputs). Interpolates are replaced as in `gpu`. Without it, `runAsync` runs the WGSL of transpiled programs,
+and skips WebGPU for programs given with `gpu` only.
+
+`return`: *this* object.
+
 ### `Compute.prototype.cpu`
 ____
 #### `Compute.prototype.cpu<T extends {[s: string]: number} = {}>(closure: (map: IMethodsMap<T> & {thread: number}) => number): Compute;`
@@ -319,13 +414,19 @@ Defines the CPU compute closure of the current thread. `T` maps each input name 
 
 ### `Compute.prototype.run`
 ____
-#### `Compute.prototype.run({ runtime = "fastest", threshold = 4096, safe = true }: { runtime?: "gpu" | "cpu" | "fallback" | "fastest"; threshold?: number; safe?: boolean } = {}): TypedArray;`
+#### `Compute.prototype.run(options?: IRunOptions): TypedArray;`
+#### `Compute.prototype.run(options: IRunOptions & { keep: true }): Tensor;`
 
-Execute the compute kernel and returns a TypedArray
+Execute the compute kernel (WebGL 2, WebGL or the CPU) and returns a TypedArray
 
-* `runtime`: execution runtime
-* `threshold`: slow GPU data size threshold, in bytes
-* `safe`: when `true`, a failure returns an output filled with zeros instead of throwing
+* `runtime`: execution runtime, `"fastest"` by default
+* `threshold`: slow GPU data size threshold, in bytes, 4096 by default
+* `safe`: when `true` (default), a failure returns an output filled with zeros instead of throwing
+* `keep`: returns a `Tensor` that stays where it was computed (see [chaining](#chaining-on-the-gpu))
+* `backend`: the only GPU backend to use: `"webgl2"` or `"webgl"` (`"webgpu"` needs `runAsync`)
+* `threads`: CPU threads of `runAsync` for transpiled programs; every core by default for outputs of 65536 items or
+  more, else 1. Where workers cannot start (or eval is forbidden), the calling thread runs the kernel, and the profile
+  says why
 
 | runtime | explanation |
 |---------|-------|
@@ -336,11 +437,34 @@ Execute the compute kernel and returns a TypedArray
 
 `return`: TypedArray.
 
+### `Compute.prototype.runAsync`
+____
+#### `Compute.prototype.runAsync(options?: IRunOptions): Promise<TypedArray>;`
+#### `Compute.prototype.runAsync(options: IRunOptions & { keep: true }): Promise<Tensor>;`
+
+As `run`, without blocking: WebGPU first (programs with WGSL), then WebGL, and the CPU on worker threads.
+
 ### `Compute.prototype.destroy`
 ____
 #### `Compute.prototype.destroy(): Compute;`
 
-Releases the WebGL context and its resources. The next GPU run creates them again.
+Releases the textures and buffers of this instance. The contexts, the WebGPU device and the compiled shaders are shared by
+every instance and stay: `Compute.release()` frees them.
+
+### `Compute.configure`
+____
+#### `Compute.configure({ webgl?, webgpu? }: IConfiguration): void;`
+
+Sets where the GPU comes from: `webgl` creates WebGL contexts (headless-gl's default export), `webgpu` is the WebGPU
+entry point (the `webgpu` package's `create([])`). `undefined` restores the browser's (`OffscreenCanvas` or a canvas,
+`navigator.gpu`). See [GPU in Node.js](#gpu-in-nodejs).
+
+### `Compute.release`
+____
+#### `Compute.release(): void;`
+
+Loses the shared WebGL contexts, destroys the WebGPU device, stops the workers and empties the shader and kernel caches.
+Everything is created again when needed.
 
 ## Tensor metadata
 A call with `Compute.tensor(Float32Array, [2, 3, 5])` would compute the following values :
@@ -376,28 +500,65 @@ type IOutput = [type: TypedArray | TypedArrayConstructor]
     | [type: TypedArray | TypedArrayConstructor, shape: number | number[]]
     | [shape: number | number[], type: TypedArray | TypedArrayConstructor];
 
-type IInput = [name: string, type: TypedArray | TypedArrayConstructor]
+type IInput = [name: string, type: TypedArray | TypedArrayConstructor | Tensor]
     | [name: string, shape: number | number[]]
-    | [name: string, type: TypedArray | TypedArrayConstructor, shape: number | number[]]
-    | [name: string, shape: number | number[], type: TypedArray | TypedArrayConstructor];
+    | [name: string, type: TypedArray | TypedArrayConstructor | Tensor, shape: number | number[]]
+    | [name: string, shape: number | number[], type: TypedArray | TypedArrayConstructor | Tensor];
+
+type IBackend = "webgpu" | "webgl2" | "webgl";
 
 interface IRunOptions {
     runtime?: "gpu" | "cpu" | "fallback" | "fastest";
     threshold?: number;
     safe?: boolean;
+    keep?: boolean;
+    backend?: IBackend;
+    threads?: number;
+}
+
+interface IProfile {
+    runtime: "gpu" | "cpu";
+    backend: IBackend | "cpu";
+    reason: string;
+    compile: number;
+    upload: number;
+    run: number;
+    read: number;
+    total: number;
+    threads: number;
+}
+
+interface IConfiguration {
+    webgl?: (width: number, height: number, attributes?: WebGLContextAttributes) => WebGLRenderingContext | null;
+    webgpu?: { requestAdapter(options?: object): Promise<unknown> };
+}
+
+class Tensor {
+    readonly meta: TensorMetadata;
+    readonly location: "cpu" | IBackend;
+    read(): TypedArray;
+    readAsync(): Promise<TypedArray>;
+    destroy(): void;
 }
 
 export default class Compute {
     static Transpile(strings: TemplateStringsArray, ...values: unknown[]): Compute;
     static transpile(code: string): Compute;
     static tensor(type: TypedArray | TypedArrayConstructor, shape: number[]): TensorMetadata;
+    static configure(configuration: IConfiguration): void;
+    static release(): void;
 
+    profile: IProfile | null;
     output(...args: IOutput): this;
     input(...args: IInput): this;
     function(name: string, result: string, code: string): this;
     cpu<T extends { [s: string]: number } = {}>(closure: (map: IMethodsMap<T> & { thread: number }) => number): this;
     gpu(code: string): this;
+    wgsl(code: string): this;
     run(options?: IRunOptions): TypedArray;
+    run(options: IRunOptions & { keep: true }): Tensor;
+    runAsync(options?: IRunOptions): Promise<TypedArray>;
+    runAsync(options: IRunOptions & { keep: true }): Promise<Tensor>;
     destroy(): this;
 }
 ```
@@ -407,9 +568,9 @@ export default class Compute {
 |--------|------|
 | `npm run build` | Builds `build/` with esbuild (bundles) and tsc (typings) |
 | `npm test` | Type checks, runs the unit tests (Node's test runner) and the browser tests |
-| `npm run test:unit [filter]` | Runs the unit tests, optionally only the files whose path contains `filter` |
-| `npm run test:browser` | Runs the GPU cases in headless Chrome (WebGL through SwiftShader); skipped without Chrome, `CHROME_BIN` picks one |
-| `npm run test:package` | Builds, then checks the published files, `require`, `import`, TypeScript consumers and the browser build |
+| `npm run test:unit [filter]` | Runs the unit tests, optionally only the files whose path contains `filter`; `COMPUTE_GPU_MODULES=<node_modules with gl and webgpu>` adds the Node.js GPU tests |
+| `npm run test:browser` | Runs the GPU cases in headless Chrome (WebGL, WebGL 2 and WebGPU through SwiftShader, CPU workers), then again on a page whose Content Security Policy forbids eval; skipped without Chrome, `CHROME_BIN` picks one |
+| `npm run test:package` | Builds, then checks the published files, `require`, `import`, TypeScript consumers and the browser builds, of `compute.js` and `compute.js/lite` |
 
 ## Licence
 _____

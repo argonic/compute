@@ -29,12 +29,14 @@ const NUMBER = /(?:\d+\.\d*|\.\d+|\d+)(?:[eE][+-]?\d+)?/y;
 const NAME = /[A-Za-z_][A-Za-z0-9_]*/y;
 const NATIVES: string[] = ["f32", "i8", "i16", "i32", "u8", "u16", "u32"];
 const ASSIGNMENTS = ["=", "+=", "-=", "*=", "/=", "%="];
-const KEYWORDS = ["if", "else", "for", "return", "break", "continue", "true", "false"];
+const KEYWORDS = ["if", "else", "for", "while", "return", "break", "continue", "true", "false"];
 /** Components of a vector, with the GLSL aliases (rgba, stpq) of the first four. */
 const COMPONENTS: { [s: string]: string } = {
   x: "x", y: "y", z: "z", w: "w", i: "i", i1: "i1", i2: "i2", i3: "i3",
   r: "x", g: "y", b: "z", a: "w", s: "x", t: "y", p: "z", q: "w",
 };
+/** A swizzle of 2 to 4 components: xyzw, rgba or stpq letters. */
+const SWIZZLE = /^(?:[xyzw]{2,4}|[rgba]{2,4}|[stpq]{2,4})$/;
 const VARIABLE_KINDS = ["", "coords"];
 const CALL_KINDS = ["access_index", "access_coords", "index_coords", "coords_index"];
 
@@ -322,6 +324,12 @@ function parser(source: string) {
     if (is("for")) {
       return [readLoop()];
     }
+    if (accept("while")) {
+      expect("(");
+      const condition = readExpression();
+      expect(")");
+      return [{ type: "for", assignables: [null, condition, null], declarations: readBody() }];
+    }
     if (accept("return")) {
       const expression = is(";") ? null : readExpression();
       expect(";");
@@ -361,11 +369,11 @@ function parser(source: string) {
   function readLoop(): IFor {
     expect("for");
     expect("(");
-    const init = readSimple();
+    const init = is(";") ? null : readSimple();
     expect(";");
-    const condition = readExpression();
+    const condition = is(";") ? null : readExpression();
     expect(";");
-    const step = readSimple();
+    const step = is(")") ? null : readSimple();
     expect(")");
     return { type: "for", assignables: [init, condition, step], declarations: readBody() };
   }
@@ -376,6 +384,27 @@ function parser(source: string) {
     if (length > 0 && peek(length).kind === "name" && !is("(", length + 1)) {
       const primitive = readPrimitive();
       const name = readIdentifier("a variable name");
+      if (accept("[")) {
+        const size = readInteger("an array size");
+        expect("]");
+        if (size < 1) {
+          throw new SyntaxError(`Invalid array size ${size} at ${position(source, peek(-1).start)}`);
+        }
+        const items: IExpression[] = [];
+        if (accept("=")) {
+          expect("{");
+          if (!is("}")) {
+            do {
+              items.push(readExpression());
+            } while (accept(","));
+          }
+          expect("}");
+          if (items.length > size) {
+            throw new SyntaxError(`Array "${name}" has ${size} items, got ${items.length} at ${position(source, peek(-1).start)}`);
+          }
+        }
+        return { type: "type", primitive, size, items, assign: { type: "assign", name, expression: defaultValue(primitive) } };
+      }
       const expression = accept("=") ? readExpression() : defaultValue(primitive);
       const declaration: IType = { type: "type", primitive, assign: { type: "assign", name, expression } };
       return declaration;
@@ -384,35 +413,46 @@ function parser(source: string) {
     return assignment || readExpression();
   }
 
+  /** `name`, `name.x`, `name[i]` or `name[i].xy` followed by an assignment operator, else null (nothing read). */
   function readAssignment(): IAssign | null {
     const token = peek();
-    if (token.kind !== "name" || KEYWORDS.includes(token.value)) {
+    if (token.kind !== "name" || KEYWORDS.includes(token.value) || is("(", 1)) {
       return null;
     }
-    const hasComponent = (is("#", 1) || is(".", 1)) && peek(2).kind === "name";
-    const operator = peek(hasComponent ? 3 : 1);
+    const start = index;
+    next();
+    let item: IExpression | undefined;
+    if (accept("[")) {
+      item = readExpression();
+      expect("]");
+    }
+    const name = readWithComponent(token.value);
+    const operator = peek();
     if (operator.kind !== "punct" || !ASSIGNMENTS.includes(operator.value)) {
+      index = start;
       return null;
-    }
-    let name = next().value;
-    if (hasComponent) {
-      next();
-      name += "#" + readComponent();
     }
     next();
     const assign: IAssign = { type: "assign", name, expression: readExpression() };
+    if (item) {
+      assign.index = item;
+    }
     if (operator.value !== "=") {
       assign.operator = operator.value as IAssign["operator"];
     }
     return assign;
   }
 
+  /** A component (`x`, `r` ...) or a swizzle (`xy`, `rgb` ...), as xyzw letters. */
   function readComponent(): string {
     const token = peek();
-    if (token.kind !== "name" || !COMPONENTS[token.value]) {
-      fail("a vector component (x, y, z, w, i, i1, i2, i3)");
+    if (token.kind === "name" && COMPONENTS[token.value]) {
+      return COMPONENTS[next().value];
     }
-    return COMPONENTS[next().value];
+    if (token.kind === "name" && SWIZZLE.test(token.value)) {
+      return next().value.split("").map((c) => COMPONENTS[c]).join("");
+    }
+    return fail("a vector component (x, y, z, w, i, i1, i2, i3) or a swizzle (xy, rgb ...)");
   }
 
   function readExpression(): IExpression {
@@ -514,7 +554,7 @@ function parser(source: string) {
     }
     if (accept("@")) {
       let name = "@" + readIdentifier("an input name");
-      if (is(".") && peek(1).kind === "name" && !COMPONENTS[peek(1).value]) {
+      if (is(".") && peek(1).kind === "name" && !COMPONENTS[peek(1).value] && !SWIZZLE.test(peek(1).value)) {
         next();
         const kindToken = peek();
         const kind = readIdentifier("an interpolate");
@@ -535,6 +575,11 @@ function parser(source: string) {
       const name = next().value;
       if (is("(")) {
         return { type: "call", name, arguments: readCallArguments() };
+      }
+      if (accept("[")) {
+        const item = readExpression();
+        expect("]");
+        return { type: "element", name: readWithComponent(name), index: item };
       }
       return { type: "variable", name: readWithComponent(name) };
     }

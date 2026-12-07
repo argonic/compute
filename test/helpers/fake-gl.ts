@@ -1,4 +1,8 @@
-/** A WebGL context that records calls, for testing the GPU path without a GPU. */
+import Compute, { TypedArrayConstructor } from "../../src/compute";
+
+type Texture = { id: number; width?: number; height?: number; pixels?: Uint8Array | null };
+
+/** A WebGL 1 context that records calls, for testing the GPU path without a GPU. */
 export class FakeGL {
   public VERTEX_SHADER = 35633;
   public FRAGMENT_SHADER = 35632;
@@ -19,35 +23,35 @@ export class FakeGL {
   public FLOAT = 5126;
   public TRIANGLES = 4;
   public UNPACK_ALIGNMENT = 3317;
+  public PACK_ALIGNMENT = 3333;
+  public MAX_TEXTURE_SIZE = 3379;
+  public FRAMEBUFFER = 36160;
+  public COLOR_ATTACHMENT0 = 36064;
+  public FRAMEBUFFER_COMPLETE = 36053;
 
   public calls: Array<[string, ...any[]]> = [];
+  /** Shader sources, in compilation order. */
   public sources: string[] = [];
-  public canvas = { width: 300, height: 150 };
-  /** Largest drawing buffer side, to simulate limits. */
-  public maxSize = Infinity;
+  /** MAX_TEXTURE_SIZE */
+  public maxSize = 4096;
   public compiles = true;
   public links = true;
+  /** Whether the framebuffer accepts the output texture. */
+  public complete = true;
   public lost = false;
   public uniforms: { [name: string]: any } = {};
-  public textures: Array<{ id: number; width?: number; height?: number; pixels?: Uint8Array }> = [];
-  /** The pixels readPixels returns. */
-  public pixels: (width: number, height: number) => Uint8Array = (w, h) => new Uint8Array(w * h * 4);
-  private ids = 0;
-  private bound: any = null;
-
-  get drawingBufferWidth() {
-    return Math.min(this.canvas.width, this.maxSize);
-  }
-
-  get drawingBufferHeight() {
-    return Math.min(this.canvas.height, this.maxSize);
-  }
+  public textures: Texture[] = [];
+  /** The bytes a draw writes into the output texture (zeros by default). */
+  public render: (width: number, height: number) => Uint8Array = (w, h) => new Uint8Array(w * h * 4);
+  protected ids = 0;
+  protected bound: Texture | null = null;
+  protected attached: Texture | null = null;
 
   public count(name: string) {
     return this.calls.filter((c) => c[0] === name).length;
   }
 
-  private record(name: string, ...args: any[]) {
+  protected record(name: string, ...args: any[]) {
     this.calls.push([name, ...args]);
   }
 
@@ -58,6 +62,10 @@ export class FakeGL {
   public getExtension(name: string) {
     this.record("getExtension", name);
     return name === "WEBGL_lose_context" ? { loseContext: () => { this.lost = true; this.record("loseContext"); } } : null;
+  }
+
+  public getParameter(name: number) {
+    return name === this.MAX_TEXTURE_SIZE ? this.maxSize : null;
   }
 
   public createShader(type: number) {
@@ -93,6 +101,10 @@ export class FakeGL {
 
   public attachShader() {}
 
+  public bindAttribLocation(_: any, index: number, name: string) {
+    this.record("bindAttribLocation", index, name);
+  }
+
   public linkProgram() {}
 
   public getProgramParameter() {
@@ -115,14 +127,29 @@ export class FakeGL {
     return { id: ++this.ids };
   }
 
-  public bindBuffer() {}
+  public bindBuffer(_target?: number, _buffer?: unknown) {}
 
-  public bufferData(_: number, data: Float32Array) {
-    this.record("bufferData", [...data]);
+  public bufferData(_: number, data: Float32Array | number) {
+    this.record("bufferData", typeof data === "number" ? data : [...data]);
   }
 
   public deleteBuffer(buffer: any) {
     this.record("deleteBuffer", buffer && buffer.id);
+  }
+
+  public createFramebuffer() {
+    return { id: ++this.ids };
+  }
+
+  public bindFramebuffer() {}
+
+  public framebufferTexture2D(_: number, __: number, ___: number, texture: Texture) {
+    this.attached = texture;
+  }
+
+  public checkFramebufferStatus() {
+    this.record("checkFramebufferStatus");
+    return this.complete ? this.FRAMEBUFFER_COMPLETE : 0;
   }
 
   public createTexture() {
@@ -135,7 +162,7 @@ export class FakeGL {
     this.record("activeTexture", unit - this.TEXTURE0);
   }
 
-  public bindTexture(_: number, texture: any) {
+  public bindTexture(_: number, texture: Texture) {
     this.bound = texture;
   }
 
@@ -145,21 +172,18 @@ export class FakeGL {
     this.record("pixelStorei", name, value);
   }
 
-  public texImage2D(_: number, __: number, ___: number, width: number, height: number, ____: number, _____: number, ______: number, pixels: Uint8Array) {
+  public texImage2D(_: number, __: number, ___: number, width: number, height: number, ____: number, _____: number, ______: number, pixels: Uint8Array | null) {
     this.record("texImage2D", width, height);
-    Object.assign(this.bound, { width, height, pixels });
+    Object.assign(this.bound as Texture, { width, height, pixels: pixels && pixels.slice() });
   }
 
-  public deleteTexture(texture: any) {
+  public deleteTexture(texture: Texture) {
     this.record("deleteTexture", texture && texture.id);
   }
 
   public getUniformLocation(_: any, name: string) {
+    this.record("getUniformLocation", name);
     return { name };
-  }
-
-  public getAttribLocation() {
-    return 0;
   }
 
   public uniform1i(location: { name: string }, value: number) {
@@ -178,10 +202,6 @@ export class FakeGL {
     this.uniforms[location.name] = [...value];
   }
 
-  public uniform2f(location: { name: string }, x: number, y: number) {
-    this.uniforms[location.name] = [x, y];
-  }
-
   public enableVertexAttribArray() {}
 
   public vertexAttribPointer() {}
@@ -192,81 +212,112 @@ export class FakeGL {
 
   public drawArrays(_: number, first: number, count: number) {
     this.record("drawArrays", first, count);
+    const target = this.attached as Texture;
+    target.pixels = this.render(target.width as number, target.height as number);
   }
 
   public readPixels(x: number, y: number, width: number, height: number, _: number, __: number, out: Uint8Array) {
     this.record("readPixels", width, height);
-    out.set(this.pixels(width, height));
+    const pixels = (this.attached && this.attached.pixels) || new Uint8Array(width * height * 4);
+    out.set(pixels.subarray(0, out.length));
+  }
+}
+
+/** A WebGL 2 context: FakeGL plus pixel buffers and fences (reads complete after `pending` polls). */
+export class FakeGL2 extends FakeGL {
+  public PIXEL_PACK_BUFFER = 35051;
+  public STREAM_READ = 35041;
+  public SYNC_GPU_COMMANDS_COMPLETE = 37143;
+  public TIMEOUT_EXPIRED = 37147;
+  public CONDITION_SATISFIED = 37148;
+  public WAIT_FAILED = 37149;
+  /** Polls answering TIMEOUT_EXPIRED before the fence completes. */
+  public pending = 2;
+  private packed: Uint8Array | null = null;
+  private packing = false;
+
+  public texStorage2D() {}
+
+  public bindBuffer(target: number, buffer: unknown) {
+    this.packing = target === this.PIXEL_PACK_BUFFER && buffer !== null;
+  }
+
+  public readPixels(x: number, y: number, width: number, height: number, a: number, b: number, out: Uint8Array | number) {
+    if (typeof out === "number") {
+      this.record("readPixels", width, height);
+      this.packed = new Uint8Array(width * height * 4);
+      super.readPixels(x, y, width, height, a, b, this.packed);
+      this.calls.pop();
+      return;
+    }
+    super.readPixels(x, y, width, height, a, b, out);
+  }
+
+  public fenceSync() {
+    this.record("fenceSync");
+    return { id: ++this.ids };
+  }
+
+  public flush() {}
+
+  public clientWaitSync() {
+    this.record("clientWaitSync");
+    return this.pending-- > 0 ? this.TIMEOUT_EXPIRED : this.CONDITION_SATISFIED;
+  }
+
+  public deleteSync() {
+    this.record("deleteSync");
+  }
+
+  public getBufferSubData(_: number, __: number, out: Uint8Array) {
+    if (this.packing && this.packed) {
+      out.set(this.packed.subarray(0, out.length));
+    }
   }
 }
 
 export interface IFakeWebGL {
+  /** The last context created. */
   gl: FakeGL;
-  /** Number of contexts created. */
+  /** Contexts created. */
   contexts: () => number;
   attributes: () => any;
   restore: () => void;
 }
 
-/** Makes `document.createElement("canvas").getContext("webgl")` return fresh fake contexts (or null). */
-export function installFakeWebGL(setup: (gl: FakeGL) => void = () => {}, available = true): IFakeWebGL {
-  const g = globalThis as any;
-  const previous = g.document;
+/**
+ * Makes `Compute.configure({ webgl })` create fake contexts (WebGL 2 ones with `version` 2, none with 0), each
+ * passed to `setup` first. `restore` releases them and the configuration.
+ */
+export function installFakeWebGL(setup: (gl: FakeGL) => void = () => {}, version: 0 | 1 | 2 = 1): IFakeWebGL {
   let created = 0;
   let attributes: any;
   const state: IFakeWebGL = {
-    gl: new FakeGL(),
+    gl: version === 2 ? new FakeGL2() : new FakeGL(),
     contexts: () => created,
     attributes: () => attributes,
-    restore: () => {
-      if (previous === undefined) {
-        delete g.document;
-      } else {
-        g.document = previous;
+    restore: () => Compute.configure({ webgl: undefined }),
+  };
+  Compute.configure({
+    webgl: (width, height, attrs) => {
+      if (version === 0) {
+        return null;
       }
+      attributes = attrs;
+      if (created > 0) {
+        state.gl = version === 2 ? new FakeGL2() : new FakeGL();
+      }
+      setup(state.gl);
+      created++;
+      return state.gl as unknown as WebGLRenderingContext;
     },
-  };
-  setup(state.gl);
-  g.document = {
-    createElement: (tag: string) => ({
-      tag,
-      getContext: (type: string, attrs: any) => {
-        if (!available || type !== "webgl") {
-          return null;
-        }
-        attributes = attrs;
-        if (created > 0) {
-          const fresh = new FakeGL();
-          setup(fresh);
-          state.gl = fresh;
-        }
-        created++;
-        return state.gl;
-      },
-    }),
-  };
+  });
   return state;
 }
 
-/** The pixel bytes the fragment shader writes for each output value (see webgl.ts). */
-export function encodePixels(values: number[], typed: string, width: number, height: number): Uint8Array {
+/** The texture bytes of output values: the typed array's own bytes (little-endian), padded to `width x height`. */
+export function encodePixels(values: number[], C: TypedArrayConstructor, width: number, height: number): Uint8Array {
   const pixels = new Uint8Array(width * height * 4);
-  values.forEach((v, i) => {
-    const p = i * 4;
-    if (typed === "float") {
-      pixels.set(new Uint8Array(new Float32Array([v]).buffer), p);
-    } else if (typed.endsWith("int8")) {
-      pixels[p + 3] = ((v % 256) + 256) % 256;
-    } else if (typed.endsWith("int16")) {
-      const m = ((v % 65536) + 65536) % 65536;
-      pixels[p + 2] = m >> 8;
-      pixels[p + 3] = m & 255;
-    } else {
-      pixels[p] = (v >>> 24) & 255;
-      pixels[p + 1] = (v >>> 16) & 255;
-      pixels[p + 2] = (v >>> 8) & 255;
-      pixels[p + 3] = v & 255;
-    }
-  });
+  pixels.set(new Uint8Array(new C(values).buffer));
   return pixels;
 }

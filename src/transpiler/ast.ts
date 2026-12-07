@@ -39,17 +39,23 @@ export interface IType {
   type: "type";
   primitive: IPrimitive;
   assign: IAssign;
+  /** Length of an array declaration (`f32 a[4]`); its `assign.expression` is then the zero of an item. */
+  size?: number;
+  /** Initial items of an array (`= {1.0, 2.0}`), the others are zero. */
+  items?: IExpression[];
 }
 
 export interface IAssign {
   type: "assign";
-  /** A variable, `name#component` for a vector component. */
+  /** A variable, `name#component` for a vector component or a swizzle (`name#xy`). */
   name: string;
+  /** The index of an array item. */
+  index?: IExpression;
   expression: IExpression;
   operator?: "+=" | "-=" | "*=" | "/=" | "%=";
 }
 
-export type IExpression = IScalar | ICall | IVariable | ITernary;
+export type IExpression = IScalar | ICall | IVariable | ITernary | IElement;
 
 export interface IScalar {
   type: "scalar";
@@ -59,8 +65,16 @@ export interface IScalar {
 
 export interface IVariable {
   type: "variable";
-  /** `thread`, a local, `@input`, `@input.coords`, each optionally followed by `#component`. */
+  /** `thread`, a local, `@input`, `@input.coords`, each optionally followed by `#component` or `#xyz` (a swizzle). */
   name: string;
+}
+
+/** An array item: `a[i]`, `a[i].x`. */
+export interface IElement {
+  type: "element";
+  /** The array, `name#component` for a component or a swizzle of the item. */
+  name: string;
+  index: IExpression;
 }
 
 export interface ICall {
@@ -85,8 +99,8 @@ export interface IKeyword {
 
 export interface IFor {
   type: "for";
-  /** Initialization, condition and step. */
-  assignables: [IAssignable, IExpression, IAssignable];
+  /** Initialization, condition and step, each optional (`while (c)` is `for (; c;)`). */
+  assignables: [IAssignable | null, IExpression | null, IAssignable | null];
   declarations: IDeclaration[];
 }
 
@@ -106,4 +120,11 @@ export interface ICondition {
   if: IIf;
   elseif: IIf[];
   else: null | IElse;
+}
+
+/** A function of the GPU code: `result name(params) { body }`, `code` being `(params) { body }`. */
+export interface IShaderFunction {
+  name: string;
+  result: string;
+  code: string;
 }

@@ -1,6 +1,9 @@
-import type { ICall, IExpression, IFunction, INative, IPrimitive, IScript } from "./ast";
+import type { IAssign, ICall, IElement, IExpression, IFunction, INative, IPrimitive, IScript } from "./ast";
 
-/** A GLSL type: float, int, bool, vecN or ivecN. */
+/** Loops are bounded (WebGL 1 requires it): this many iterations at most, on every backend. */
+export const MAX_ITERATIONS = 8388608;
+
+/** A GLSL type: float, int, bool, vecN, ivecN, or an array of one of them: `float[4]`. */
 export type GType = string;
 
 export interface IInputInfo {
@@ -15,13 +18,22 @@ export const COMPARISON = ["lt", "lte", "gt", "gte", "eq", "neq"];
 export const STEPS = ["increment_post", "increment_pre", "decrement_post", "decrement_pre"];
 /** Builtins whose result has the (float) type of their first argument, with their arity. */
 export const FLOAT_SAME: { [name: string]: number | [number, number] } = {
-  exp: 1, exp2: 1, log: 1, log2: 1, sqrt: 1, floor: 1, ceil: 1, fract: 1, abs: 1, sign: 1, normalize: 1,
-  sin: 1, cos: 1, tan: 1, asin: 1, acos: 1, atan: [1, 2], min: 2, max: 2, clamp: 3, mix: 3,
+  exp: 1, exp2: 1, log: 1, log2: 1, sqrt: 1, inversesqrt: 1, floor: 1, ceil: 1, fract: 1, round: 1, trunc: 1,
+  abs: 1, sign: 1, normalize: 1, radians: 1, degrees: 1, sin: 1, cos: 1, tan: 1, asin: 1, acos: 1, atan: [1, 2],
+  min: 2, max: 2, mod: 2, cross: 2, reflect: 2, clamp: 3, mix: 3,
 };
 /** Builtins returning a float, with their arity. */
 export const FLOAT_SCALAR: { [name: string]: number } = { length: 1, distance: 2, dot: 2, color: 1 };
 
 export const nativeType = (native: INative): GType => (native === "f32" ? "float" : "int");
+export const isArray = (t: GType) => t.endsWith("]");
+/** The item type and the length of an array type. */
+export const itemOf = (t: GType): [GType, number] => [t.slice(0, t.indexOf("[")), +t.slice(t.indexOf("[") + 1, -1)];
+/** Whether a component is a swizzle of several components (`xy`), not one (`x`, `i1`). */
+export const isSwizzle = (component: string) => /^[xyzw]{2,4}$/.test(component);
+/** The indexes of the components of a component or a swizzle. */
+export const componentIndexes = (component: string) =>
+  isSwizzle(component) ? component.split("").map((c) => COMPONENT_INDEX[c]) : [COMPONENT_INDEX[component]];
 export const isVector = (t: GType) => t.indexOf("vec") !== -1;
 export const sizeOf = (t: GType) => (isVector(t) ? +t.replace(/\D/g, "") : 1);
 export const baseOf = (t: GType): GType => (t.startsWith("ivec") ? "int" : t.startsWith("vec") ? "float" : t);
@@ -85,6 +97,48 @@ export function splitComponent(name: string): [string, string | undefined] {
   return at === -1 ? [name, undefined] : [name.slice(0, at), name.slice(at + 1)];
 }
 
+/** The type of a component or a swizzle of a value of the given type. */
+function componentType(base: string, type: GType, component: string | undefined, write = false): GType {
+  if (component === undefined) {
+    return type;
+  }
+  const indexes = componentIndexes(component);
+  if (!isVector(type) || indexes.some((i) => i >= sizeOf(type))) {
+    throw new SyntaxError(`"${base}" (${type}) has no component "${component}"`);
+  }
+  if (write && new Set(indexes).size !== indexes.length) {
+    throw new SyntaxError(`Cannot assign the swizzle "${component}" of "${base}": it repeats a component`);
+  }
+  return indexes.length === 1 ? baseOf(type) : (baseOf(type) === "int" ? "ivec" : "vec") + indexes.length;
+}
+
+function arrayType(base: string, env: Env, index: IExpression): GType {
+  const type = env.vars.get(base);
+  if (type === undefined || !isArray(type)) {
+    throw new SyntaxError(type === undefined ? `Unknown variable "${base}"` : `"${base}" (${type}) is not an array`);
+  }
+  if (isVector(typeOf(index, env))) {
+    throw new SyntaxError(`The index of "${base}" must be a scalar`);
+  }
+  return itemOf(type)[0];
+}
+
+/** The type of an array item, or of a component of it. */
+export function elementType(e: IElement, env: Env): GType {
+  const [base, component] = splitComponent(e.name);
+  return componentType(base, arrayType(base, env, e.index), component);
+}
+
+/** The type of the target of an assignment. */
+export function targetType(assign: IAssign, env: Env): GType {
+  const [base, component] = splitComponent(assign.name);
+  if (assign.index) {
+    return componentType(base, arrayType(base, env, assign.index), component, true);
+  }
+  const type = variableType(base, env);
+  return componentType(base, type, component, true);
+}
+
 export function variableType(name: string, env: Env): GType {
   const [base, component] = splitComponent(name);
   let type: GType | undefined;
@@ -99,14 +153,11 @@ export function variableType(name: string, env: Env): GType {
     if (type === undefined) {
       throw new SyntaxError(`Unknown variable "${base}"`);
     }
-  }
-  if (component !== undefined) {
-    if (!isVector(type) || COMPONENT_INDEX[component] >= sizeOf(type)) {
-      throw new SyntaxError(`"${base}" (${type}) has no component "${component}"`);
+    if (isArray(type)) {
+      throw new SyntaxError(`The array "${base}" can only be read item by item: ${base}[index]`);
     }
-    return baseOf(type);
   }
-  return type;
+  return componentType(base, type, component);
 }
 
 export function arithmetic(types: GType[]): GType {
@@ -159,11 +210,15 @@ export function callType(call: ICall, env: Env): GType {
   }
   if (FLOAT_SAME[name] !== undefined) {
     arity(call, FLOAT_SAME[name]);
-    return floatify(args()[0]);
+    const type = floatify(args()[0]);
+    if (name === "cross" && type !== "vec3") {
+      throw new SyntaxError(`cross() expects vec3 arguments, got ${type}`);
+    }
+    return type;
   }
-  if (name === "step") {
-    arity(call, 2);
-    return floatify(args()[1]);
+  if (name === "step" || name === "smoothstep") {
+    arity(call, name === "step" ? 2 : 3);
+    return floatify(args()[call.arguments.length - 1]);
   }
   if (FLOAT_SCALAR[name] !== undefined) {
     arity(call, FLOAT_SCALAR[name]);
@@ -202,5 +257,7 @@ export function typeOf(expression: IExpression, env: Env): GType {
     }
     case "call":
       return callType(expression, env);
+    case "element":
+      return elementType(expression, env);
   }
 }

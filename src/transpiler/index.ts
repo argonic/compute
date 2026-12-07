@@ -1,8 +1,10 @@
 import type { INative } from "./ast";
 
 export type * from "./ast";
-export { compileCPU } from "./cpu";
+export { closureKernel } from "./closure";
+export { compileCPU, kernel } from "./js";
 export { emitGLSL } from "./glsl";
+export { emitWGSL } from "./wgsl";
 export { parseCode, parseExpression } from "./parse";
 
 /** The typed array of a native type. */

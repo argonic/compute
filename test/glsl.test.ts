@@ -46,8 +46,9 @@ describe("GLSL: expressions", () => {
   });
 
   it("emits unary operators", () => {
-    assert.equal(glsl("f32 x = 1.0; return -x;")[1], "return (-x);");
-    assert.equal(glsl("f32 x = 1.0; return +x;")[1], "return (+x);");
+    assert.equal(glsl("f32 x = 1.0; return -x;")[1], "return (- x);");
+    assert.equal(glsl("f32 x = 1.0; return +x;")[1], "return (+ x);");
+    assert.equal(ret("-(-3.0)"), "return (- -3.0);");
   });
 
   it("emits interpolates for the shader helpers", () => {
@@ -136,7 +137,8 @@ describe("GLSL: statements", () => {
   });
 
   it("emits bounded loops whose break stops them", () => {
-    assert.deepEqual(glsl("i32 s = 0; for (i32 i = 0; i < 10; i++) { if (i == 5) { break; } s += i; }").slice(1, 11), [
+    assert.deepEqual(glsl("i32 s = 0; for (i32 i = 0; i < 10; i++) { if (i == 5) { break; } s += i; }").slice(1, 12), [
+      "{",
       "int i = 0;",
       "for (int _loop0 = 0; _loop0 < 8388608; _loop0++) {",
       "if (!(i < 10)) {",
@@ -152,7 +154,8 @@ describe("GLSL: statements", () => {
 
   it("wraps loops using continue so that the step still runs", () => {
     const code = glsl("for (i32 i = 0; i < 10; i++) { if (i == 5) { continue; } if (i == 7) { break; } }");
-    assert.deepEqual(code.slice(0, 19), [
+    assert.deepEqual(code.slice(0, 20), [
+      "{",
       "int i = 0;",
       "for (int _loop0 = 0; _loop0 < 8388608; _loop0++) {",
       "if (!(i < 10)) {",
@@ -209,5 +212,61 @@ describe("GLSL: functions", () => {
 
   it("refuses unknown functions", () => {
     assert.throws(() => glsl("return nope(1.0);"), /Unknown function "nope"/);
+  });
+});
+
+describe("GLSL: arrays, swizzles, while loops and the new builtins", () => {
+  const v2 = (body: string) => {
+    const { code } = emitGLSL(parseCode(`f32(1) (f32[4] a) { ${body} }`), 2);
+    return code.split("\n").map((l) => l.trim()).filter(Boolean);
+  };
+
+  it("declares arrays item by item, zeroing the others in a loop", () => {
+    assert.equal(glsl("f32 x[4] = {1.0, 2};")[0], "float x[4]; for (int _k0 = 2; _k0 < 4; _k0++) { x[_k0] = 0.0; }; x[0] = 1.0; x[1] = 2.0;");
+    assert.equal(glsl("vec2 x[2] = {vec2(1.0), vec2(2.0)};")[0], "vec2 x[2]; x[0] = vec2(1.0); x[1] = vec2(2.0);");
+  });
+
+  it("indexes arrays directly with clamped indexes on WebGL 2", () => {
+    assert.deepEqual(v2("f32 x[3]; x[thread] += 1.0; return x[thread - 1];").slice(1, 3), ["x[clampIndex(thread, 3)] += 1.0;", "return x[clampIndex((thread - 1), 3)];"]);
+    assert.equal(v2("vec3 x[2]; x[1].yz = vec2(1.0); return 0.0;")[1], "x[clampIndex(1, 2)].yz = vec2(1.0);");
+  });
+
+  it("goes through loops on WebGL 1, whose shaders only index arrays with loop indexes", () => {
+    const { code, functions } = emitGLSL(parseCode("f32(1) () { f32 x[3]; x[thread] *= 2.0; return x[thread]; }"));
+    const lines = code.split("\n").map((l) => l.trim()).filter(Boolean);
+    assert.equal(lines[1], "{ int _k1_i = clampIndex(thread, 3); float _k1_v = 2.0; for (int _k1 = 0; _k1 < 3; _k1++) { if (_k1 == _k1_i) { x[_k1] *= _k1_v; } } };");
+    assert.equal(lines[2], "return get_float_3(x, clampIndex(thread, 3));");
+    assert.equal(functions[0].name, "get_float_3");
+    assert.ok(functions[0].code.startsWith("(float a[3], int i) {\n  for (int k = 0; k < 3; k++) {"));
+  });
+
+  it("swizzles built-in vectors and rebuilds struct vectors", () => {
+    assert.equal(glsl("vec3 v = vec3(1.0); vec2 w = v.zx; return 0.0;")[1], "vec2 w = v.zx;");
+    assert.equal(glsl("vec4 v = vec4(1.0); v.xy = v.wz; return 0.0;")[1], "v.xy = v.wz;");
+    assert.equal(glsl("vec5<f32> v = vec5(1.0); vec2 w = v.wx; return 0.0;")[1], "vec2 w = vec2(v.w, v.x);");
+    assert.equal(glsl("ivec2 c = @b.coords.yx; return 0.0;")[0], "ivec2 c = $b__coords.yx;");
+    assert.throws(() => glsl("vec5<f32> v = vec5(1.0); v.xy = vec2(1.0);"), /only vec2 to vec4 swizzles can be assigned/);
+    assert.throws(() => glsl("vec2 v = vec2(1.0); v.xx = vec2(1.0);"), /repeats a component/);
+    assert.throws(() => glsl("vec2 v = vec2(1.0); vec2 w = v.xz;"), /has no component "xz"/);
+  });
+
+  it("emits while loops and empty for parts", () => {
+    const code = glsl("i32 n = 0; while (n < 3) { n++; } for (;;) { break; }");
+    assert.deepEqual(code.slice(1, 9), ["{", "for (int _loop0 = 0; _loop0 < 8388608; _loop0++) {", "if (!(n < 3)) {", "break;", "}", "n++;", "}", "}"]);
+    assert.deepEqual(code.slice(9, 14), ["{", "for (int _loop1 = 0; _loop1 < 8388608; _loop1++) {", "break;", "}", "}"]);
+  });
+
+  it("emits the new builtins", () => {
+    assert.equal(ret("round(1.5)"), "return floor(1.5 + 0.5);");
+    assert.equal(ret("trunc(-1.5)"), "return ftrunc(-1.5);");
+    assert.equal(v2("return trunc(-1.5);")[0], "return trunc(-1.5);");
+    assert.equal(ret("mod(5, 3.0)"), "return mod(5.0, 3.0);");
+    assert.equal(ret("smoothstep(0, 1, 0.5)"), "return smoothstep(0.0, 1.0, 0.5);");
+    assert.equal(ret("inversesqrt(4.0) + radians(90.0) + degrees(1.0)"), "return ((inversesqrt(4.0) + radians(90.0)) + degrees(1.0));");
+    assert.deepEqual(glsl("vec3 c = cross(vec3(1.0), vec3(2.0)); vec3 r = reflect(c, c); return r.x;").slice(0, 2), [
+      "vec3 c = cross(vec3(1.0), vec3(2.0));",
+      "vec3 r = reflect(c, c);",
+    ]);
+    assert.throws(() => glsl("vec2 c = cross(vec2(1.0), vec2(2.0));"), /cross\(\) expects vec3 arguments, got vec2/);
   });
 });

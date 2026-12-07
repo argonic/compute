@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import { describe, it } from "node:test";
-import Compute, { Compute as Named, ICPUMap, IMethodsMap, TensorMetadata, TypedArray, Vector } from "../src/compute";
+import { after, describe, it } from "node:test";
+import Compute, { Compute as Named, ICPUMap, IMethodsMap, IProfile, Tensor, TensorMetadata, TypedArray, Vector } from "../src";
 
 const cpu = (c: Compute) => [...c.run({ runtime: "cpu", safe: false })];
 
@@ -196,7 +196,7 @@ describe("Compute: CPU runs", () => {
     assert.deepEqual([...c.run({ runtime: "fallback" })], [1, 2]);
     assert.deepEqual([...c.run({ threshold: 1 })], [1, 2]);
     assert.deepEqual([...c.run({ runtime: "gpu" })], [0, 0]);
-    assert.throws(() => c.run({ runtime: "gpu", safe: false }), /WebGL context cannot be created/);
+    assert.throws(() => c.run({ runtime: "gpu", safe: false }), /WebGL is not available/);
   });
 
   it("returns zeros from a computation without a CPU closure", () => {
@@ -322,6 +322,33 @@ describe("Compute: README API", () => {
   });
 });
 
+describe("Compute: README backends", () => {
+  after(() => Compute.release());
+
+  it("runs the blur and chaining examples on the CPU", async () => {
+    const size = 8;
+    const blur = Compute.transpile(`f32[${size}, ${size}] (f32[${size}, ${size}] image) {
+      ivec2 c = @image.coords;
+      return (@image.access_coords(c - ivec2(1, 0)) + @image + @image.access_coords(c + ivec2(1, 0))) / 3.0;
+    }`);
+    const pixels = new Float32Array(size * size).map((_, i) => i);
+    const output = await blur.input("image", pixels).runAsync();
+    // c.x is the row: the neighbours are above and below, clamped at the edges
+    assert.equal(output[9], Math.fround((1 + 9 + 17) / 3));
+    assert.equal(output[1], Math.fround((1 + 1 + 9) / 3));
+    assert.deepEqual([...(await blur.runAsync({ runtime: "cpu", threads: 4 }))], [...output]);
+    blur.run({ threshold: 128 });
+    assert.equal(blur.profile!.reason, 'input "image" has 256 bytes, over the threshold of 128; the GPU failed (WebGL is not available)');
+    const data = new Float32Array(4096).map((_, i) => i);
+    const a = Compute.transpile("f32[4096] (f32[4096] x) { return @x * 2.0; }").input("x", data);
+    const b = Compute.transpile("f32[4096] (f32[4096] y) { return sqrt(@y); }");
+    const tensor = await a.runAsync({ keep: true });
+    const result = await b.input("y", tensor).runAsync();
+    assert.equal(result[8], 4);
+    tensor.destroy();
+  });
+});
+
 describe("Compute: typings", () => {
   it("types the interpolates of the CPU closure", () => {
     new Compute().cpu<{ a: 3; b: 1 }>((map) => {
@@ -352,5 +379,164 @@ describe("Compute: typings", () => {
     const typed: TensorMetadata["typed"] = "uint32";
     const out: TypedArray = new Compute().run();
     assert.ok(map && methods && v8 && v7 && meta.typed === typed && out);
+  });
+});
+
+describe("Compute: tensors", () => {
+  it("keeps CPU outputs as tensors that feed other instances with their shape", () => {
+    const kept = Compute.transpile("i16[2, 3] () { return thread * 2; }").run({ runtime: "cpu", keep: true });
+    assert.ok(kept instanceof Tensor);
+    assert.equal(kept.location, "cpu");
+    assert.deepEqual(kept.meta.shape, [2, 3]);
+    const next = Compute.transpile("i16[2, 3] (i16[2, 3] a) { return @a + @a.coords.x; }").input("a", kept);
+    assert.deepEqual(cpu(next), [0, 2, 4, 7, 9, 11]);
+    // a declared input takes the tensor's shape when it has none
+    const closure = new Compute().input("x", kept).output(Int16Array, [6]).cpu<{ x: 2 }>(({ $x, $x__coords }) => $x + $x__coords.y);
+    assert.deepEqual(cpu(closure), [0, 3, 6, 6, 9, 12]);
+  });
+
+  it("reads asynchronously, and refuses reads after destroy", async () => {
+    const kept = new Compute().output(Float32Array, [2]).cpu(({ thread }) => thread + 0.5).run({ runtime: "cpu", keep: true });
+    assert.deepEqual([...(await kept.readAsync())], [0.5, 1.5]);
+    kept.destroy();
+    assert.throws(() => kept.read(), /The tensor was destroyed/);
+    await assert.rejects(kept.readAsync(), /The tensor was destroyed/);
+    assert.throws(() => new Compute().input("x", kept).output(Float32Array, [2]).run({ runtime: "cpu", safe: false }), /destroyed/);
+  });
+
+  it("refuses tensors shorter than the declared shape", () => {
+    const kept = new Compute().output(Float32Array, [2]).run({ runtime: "cpu", keep: true });
+    const c = new Compute().input("x", Float32Array, [4]);
+    assert.throws(() => c.input("x", kept), /Input "x" has 2 items, its shape \[4\] needs 4/);
+  });
+});
+
+describe("Compute: profiles", () => {
+  it("is null before the first run, then says what ran and why", () => {
+    const c = new Compute().output(Float32Array, [4]).cpu(({ thread }) => thread);
+    assert.equal(c.profile, null);
+    c.run({ runtime: "cpu" });
+    const profile = c.profile as unknown as IProfile;
+    assert.deepEqual([profile.runtime, profile.backend, profile.reason, profile.threads], ["cpu", "cpu", 'runtime "cpu"', 1]);
+    for (const key of ["compile", "upload", "run", "read", "total"] as const) {
+      assert.ok(profile[key] >= 0, key);
+    }
+    assert.ok(profile.total >= profile.run);
+  });
+
+  it("records the failure of a safe run", () => {
+    const c = new Compute().output(Float32Array, [1]).cpu(() => {
+      throw new Error("boom");
+    });
+    c.run({ runtime: "cpu" });
+    assert.equal(c.profile!.reason, 'runtime "cpu"; failed (boom)');
+  });
+
+  it("records the fallback to the CPU without WebGL", () => {
+    const c = new Compute().output(Float32Array, [2]).cpu(() => 1).gpu("return 1.0;");
+    c.run({ runtime: "fallback" });
+    assert.equal(c.profile!.reason, 'runtime "fallback"; the GPU failed (WebGL is not available)');
+  });
+});
+
+describe("Compute: runAsync", () => {
+  after(() => Compute.release());
+
+  it("runs closures and transpiled programs on the CPU", async () => {
+    const closure = new Compute().output(Float32Array, [3]).cpu(({ thread }) => thread * 2);
+    assert.deepEqual([...(await closure.runAsync({ runtime: "cpu" }))], [0, 2, 4]);
+    const program = Compute.transpile("f32[3] (f32[3] a) { return @a + 1.0; }").input("a", new Float32Array([1, 2, 3]));
+    assert.deepEqual([...(await program.runAsync())], [2, 3, 4]);
+    assert.equal(program.profile!.threads, 1);
+    const kept = await program.runAsync({ runtime: "cpu", keep: true });
+    assert.equal(kept.location, "cpu");
+  });
+
+  it("falls back to the CPU without a GPU, and returns zeros on failure unless safe is false", async () => {
+    const program = Compute.transpile("f32[2] () { return 3.0; }");
+    assert.deepEqual([...(await program.runAsync({ runtime: "fallback" }))], [3, 3]);
+    assert.equal(program.profile!.reason, 'runtime "fallback"; the GPU failed (WebGL is not available)');
+    assert.deepEqual([...(await program.runAsync({ runtime: "gpu", backend: "webgpu" }))], [0, 0]);
+    await assert.rejects(program.runAsync({ runtime: "gpu", backend: "webgpu", safe: false }), /WebGPU is not available/);
+  });
+
+  it("splits transpiled programs across worker threads, with the same results", async () => {
+    const source = `i32[1000] (i32[1000] a, f32[10, 10] m) {
+      i32 sum = 0;
+      for (i32 i = 0; i < 10; i++) { sum += int(@m.access_coords(ivec2(i, thread % 10))); }
+      return @a * 3 + sum;
+    }`;
+    const a = new Int32Array(1000).map((_, i) => i - 500);
+    const m = new Float32Array(100).map((_, i) => i % 7);
+    const program = Compute.transpile(source).input("a", a).input("m", m);
+    const single = program.run({ runtime: "cpu", safe: false });
+    const parallel = await program.runAsync({ runtime: "cpu", threads: 3, safe: false });
+    assert.equal(parallel.constructor, Int32Array);
+    assert.deepEqual([...parallel], [...single]);
+    assert.equal(program.profile!.threads, 3);
+    // the workers stay ready for the next run
+    assert.deepEqual([...(await program.runAsync({ runtime: "cpu", threads: 3, safe: false }))], [...single]);
+  });
+
+  it("uses every core for large outputs, and one thread for closures", async () => {
+    const program = Compute.transpile("u8[70000] () { return thread % 256; }");
+    const out = await program.runAsync({ runtime: "cpu", safe: false });
+    assert.deepEqual([out[0], out[255], out[256], out[69999]], [0, 255, 0, 69999 % 256]);
+    assert.ok(program.profile!.threads >= 1);
+    const closure = new Compute().output(Float32Array, [4]).cpu(({ thread }) => thread);
+    await closure.runAsync({ runtime: "cpu", threads: 4 });
+    assert.equal(closure.profile!.threads, 1);
+  });
+
+  it("runs on the calling thread when the workers fail, and says why", async () => {
+    const program = Compute.transpile("f32[8] (f32[8] a) { return @a; }").input("a", new Float32Array(8));
+    // data the calling thread reads, but that cannot be copied into shared memory for the workers
+    (program as any).inputs.a.data = { ...[1, 2, 3, 4, 5, 6, 7, 8], length: 8 };
+    const out = await program.runAsync({ runtime: "cpu", threads: 2, safe: false });
+    assert.deepEqual([...out], [1, 2, 3, 4, 5, 6, 7, 8]);
+    assert.match(program.profile!.reason, /^runtime "cpu"; the workers failed \(/);
+    assert.equal(program.profile!.threads, 1);
+  });
+});
+
+describe("Compute: configuration", () => {
+  after(() => Compute.release());
+
+  it("uses the WebGL factory and the WebGPU entry point it is given, until they are reset", async () => {
+    let asked = 0;
+    Compute.configure({
+      webgl: () => {
+        asked++;
+        return null;
+      },
+      webgpu: {
+        requestAdapter: async () => {
+          asked += 10;
+          return null;
+        },
+      },
+    });
+    const program = Compute.transpile("f32[2] () { return 1.0; }");
+    assert.throws(() => program.run({ runtime: "gpu", safe: false }), /WebGL is not available/);
+    await assert.rejects(program.runAsync({ runtime: "gpu", backend: "webgpu", safe: false }), /WebGPU is not available/);
+    assert.equal(asked, 11);
+    Compute.configure({ webgl: undefined, webgpu: undefined });
+    Compute.configure({});
+    assert.throws(() => program.run({ runtime: "gpu", safe: false }), /WebGL is not available/);
+    assert.equal(asked, 11);
+  });
+
+  it("releases the transpiled programs: transpiling again works", () => {
+    const code = "f32[1] () { return 2.0; }";
+    Compute.transpile(code);
+    Compute.release();
+    assert.deepEqual(cpu(Compute.transpile(code)), [2]);
+  });
+
+  it("takes a WGSL body that replaces the transpiled one", async () => {
+    const program = Compute.transpile("f32[2] () { return 1.0; }").wgsl("return 2.0;");
+    assert.equal(program.wgsl("return 3.0;"), program);
+    // the CPU kernel stays the transpiled one
+    assert.deepEqual(cpu(program), [1, 1]);
   });
 });

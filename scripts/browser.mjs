@@ -1,8 +1,11 @@
-// Runs test/browser/cases.ts in headless Chrome (WebGL through SwiftShader) against the browser bundle: every case
-// must give the same values on the GPU as expected. `--build` tests build/compute.min.js instead of a fresh bundle.
-// Skipped (with a notice) when no Chrome or Chromium is found; CHROME_BIN picks one.
+// Runs test/browser/cases.ts in headless Chrome (WebGL and WebGPU through SwiftShader) against the browser bundle:
+// every case must give the expected values on every backend. `--build` tests build/compute.min.js instead of a fresh
+// bundle. The cases run on index.html, then on csp.html, served with a Content Security Policy that forbids eval and
+// blob workers; each page posts its results to a local server. Skipped (with a notice) when no Chrome or Chromium is
+// found; CHROME_BIN picks one.
 import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -31,13 +34,15 @@ if (!chrome) {
 }
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "compute-browser-"));
+let child = null;
+let server = null;
 try {
   if (useBuild) {
     fs.copyFileSync(path.join(root, "build", "compute.min.js"), path.join(dir, "compute.min.js"));
   } else {
     await build({
       absWorkingDir: root,
-      entryPoints: ["src/compute.ts"],
+      entryPoints: ["src/index.ts"],
       outfile: path.join(dir, "compute.min.js"),
       bundle: true,
       minify: true,
@@ -57,53 +62,69 @@ try {
     target: "es2019",
     logLevel: "warning",
   });
-  fs.writeFileSync(
-    path.join(dir, "index.html"),
-    '<!DOCTYPE html><html><body><script src="compute.min.js"></script><script src="cases.js"></script></body></html>',
-  );
-  const args = [
-    "--headless=new",
-    "--no-sandbox",
-    "--no-first-run",
-    "--no-default-browser-check",
-    "--use-angle=swiftshader",
-    "--enable-unsafe-swiftshader",
-    "--ignore-gpu-blocklist",
-    "--allow-file-access-from-files",
-    "--virtual-time-budget=60000",
-    `--user-data-dir=${path.join(dir, "profile")}`,
-    "--dump-dom",
-    `file://${path.join(dir, "index.html")}`,
-  ];
+  const page = '<!DOCTYPE html><html><body><script src="compute.min.js"></script><script src="cases.js"></script></body></html>';
+  fs.writeFileSync(path.join(dir, "index.html"), page);
+  fs.writeFileSync(path.join(dir, "csp.html"), page);
   const started = Date.now();
-  const html = await new Promise((resolve, reject) => {
-    const child = spawn(chrome, args, { stdio: ["ignore", "pipe", "pipe"] });
-    let out = "";
-    let err = "";
-    const timer = setTimeout(() => {
-      child.kill("SIGKILL");
-      reject(new Error(`Chrome timed out\n${err}`));
-    }, 180000);
-    child.stdout.on("data", (d) => (out += d));
-    child.stderr.on("data", (d) => (err += d));
-    child.on("close", () => {
-      clearTimeout(timer);
-      resolve(out || err);
+  const text = await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("Chrome timed out")), 300000);
+    const pages = [];
+    server = http.createServer((req, res) => {
+      if (req.method === "POST") {
+        let body = "";
+        req.on("data", (d) => (body += d));
+        req.on("end", () => {
+          res.end();
+          pages.push(...JSON.parse(body));
+          // index.html, then csp.html
+          if (req.headers.referer && req.headers.referer.includes("csp")) {
+            clearTimeout(timer);
+            resolve(JSON.stringify(pages));
+          }
+        });
+        return;
+      }
+      const file = path.join(dir, path.basename(req.url === "/" ? "index.html" : req.url));
+      if (file.endsWith("csp.html")) {
+        res.setHeader("Content-Security-Policy", "script-src 'self'");
+      }
+      res.setHeader("Content-Type", file.endsWith(".js") ? "text/javascript" : "text/html");
+      res.end(fs.existsSync(file) ? fs.readFileSync(file) : "");
+    });
+    server.listen(0, "127.0.0.1", () => {
+      child = spawn(chrome, [
+        "--headless=new",
+        "--no-sandbox",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--use-angle=swiftshader",
+        "--enable-unsafe-swiftshader",
+        "--enable-unsafe-webgpu",
+        "--enable-features=Vulkan",
+        "--use-webgpu-adapter=swiftshader",
+        "--ignore-gpu-blocklist",
+        `--user-data-dir=${path.join(dir, "profile")}`,
+        `http://127.0.0.1:${server.address().port}/`,
+      ], { stdio: "ignore" });
+      child.on("exit", () => reject(new Error("Chrome exited before the results")));
     });
   });
-  const match = /<pre id="results">([\s\S]*?)<\/pre>/.exec(html);
-  if (!match) {
-    console.error("No results in the page:\n" + html.slice(0, 4000));
-    process.exit(1);
-  }
-  const text = match[1].replace(/&quot;/g, '"').replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
   const results = JSON.parse(text);
   const failed = results.filter((r) => !r.ok);
   for (const r of failed) {
     console.log(`not ok - ${r.name}: ${r.details}`);
   }
-  console.log(`browser (${chrome}${useBuild ? ", build/compute.min.js" : ""}): ${results.length - failed.length}/${results.length} cases pass on the GPU in ${Date.now() - started} ms`);
+  console.log(`browser (${chrome}${useBuild ? ", build/compute.min.js" : ""}): ${results.length - failed.length}/${results.length} checks pass in ${Date.now() - started} ms`);
   process.exitCode = failed.length === 0 ? 0 : 1;
 } finally {
-  fs.rmSync(dir, { recursive: true, force: true });
+  if (child && child.exitCode === null) {
+    child.removeAllListeners("exit");
+    const exited = new Promise((resolve) => child.on("exit", resolve));
+    child.kill("SIGKILL");
+    await exited;
+  }
+  if (server) {
+    server.close();
+  }
+  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
 }

@@ -1,12 +1,21 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import Compute from "../src/compute";
-import { cast } from "../src/transpiler/cpu";
-import { compileCPU, parseCode } from "../src/transpiler";
+import Compute from "../src";
+import { closureKernel, compileCPU, kernel, parseCode } from "../src/transpiler";
+import { helpers } from "../src/transpiler/js";
 
-/** Runs the body of a script without inputs for one thread. */
+/**
+ * Runs the body of a script without inputs for one thread (the raw result, before an output array converts it), with
+ * the generated kernel and with the closure kernel (the one used without eval), which must agree.
+ */
 function main(body: string, native = "f32", thread = 0, functions = ""): any {
-  return compileCPU(parseCode(`${functions} ${native}(1) () { ${body} }`))({ thread });
+  const script = parseCode(`${functions} ${native}(1) () { ${body} }`);
+  const generated: number[] = [];
+  const closures: number[] = [];
+  kernel(compileCPU(script))({}, generated, thread, thread + 1);
+  closureKernel(parseCode(`${functions} ${native}(1) () { ${body} }`))({}, closures, thread, thread + 1);
+  assert.deepEqual(closures, generated, "the closure kernel agrees with the generated one");
+  return generated[0];
 }
 
 const value = (expression: string, native = "f32") => main(`return ${expression};`, native);
@@ -138,13 +147,15 @@ describe("CPU: variables", () => {
   });
 
   it("casts values to GLSL types", () => {
-    assert.equal(cast(2.7, "int"), 2);
-    assert.equal(cast(Infinity, "int"), 0);
-    assert.equal(cast(NaN, "int"), 0);
-    assert.equal(cast(1, "bool"), true);
-    assert.equal(cast({ x: 3.5, y: 1 }, "float"), 3.5);
-    assert.deepEqual(cast(1.5, "ivec2"), { x: 1, y: 1 });
-    assert.deepEqual(cast({ x: 1.5 }, "vec3"), { x: 1.5, y: 0, z: 0 });
+    const { T, R } = helpers();
+    assert.equal(T(2.7), 2);
+    assert.equal(T(-2.7), -2);
+    assert.equal(T(Infinity), 0);
+    assert.equal(T(NaN), 0);
+    assert.equal(value("float(vec2(3.5, 1.0))"), 3.5);
+    assert.deepEqual(R(1.5, 2, 1), [1, 1]);
+    assert.deepEqual(R([1.5], 3, 0), [1.5, 0, 0]);
+    assert.equal(main("bool b = 2; return b ? 1.0 : 0.0;"), 1);
   });
 });
 
@@ -372,5 +383,83 @@ describe("CPU: interpolates", () => {
   it("refuses unknown inputs", () => {
     assert.throws(() => transpile("return @b;"), /Unknown input "@b"/);
     assert.throws(() => transpile("return @b.access_index(1);"), /Unknown input "@b"/);
+  });
+});
+
+describe("CPU: arrays, swizzles, while loops and the new builtins", () => {
+  it("declares arrays with zeros after the given items, and clamps their indexes", () => {
+    assert.equal(main("f32 a[4] = {1.5, 2.5}; return a[0] + a[1] + a[2] + a[3];"), 4);
+    assert.equal(main("f32 a[3] = {1.0, 2.0, 3.0}; return a[-5] * 10.0 + a[99];"), 13);
+    assert.equal(main("i32 a[3]; a[1] = 7.9; return float(a[1]);"), 7);
+  });
+
+  it("assigns array items, compound assignments and components included", () => {
+    assert.equal(main("f32 a[3]; for (i32 i = 0; i < 3; i++) { a[i] += float(i) * 2.0; } a[2] %= 3.0; return a[1] * 10.0 + a[2];"), 21);
+    assert.equal(main("vec2 v[2]; v[1].y = 3.0; v[0] = v[1]; v[1].x += 1.0; return v[0].y + v[1].x * 10.0;"), 13);
+  });
+
+  it("keeps array items apart", () => {
+    assert.equal(main("vec2 v[2]; v[0].x = 1.0; return v[1].x;"), 0);
+  });
+
+  it("refuses to read an array without an index, or to index a non-array", () => {
+    assert.throws(() => main("f32 a[2]; return a;"), /can only be read item by item/);
+    assert.throws(() => main("f32 a = 1.0; return a[0];"), /"a" \(float\) is not an array/);
+    assert.throws(() => main("f32 a[2]; return a[vec2(1.0)];"), /index of "a" must be a scalar/);
+  });
+
+  it("reads and writes swizzles", () => {
+    assert.equal(main("vec4 c = vec4(1.0, 2.0, 3.0, 4.0); vec3 v = c.wzy; return v.x * 100.0 + v.y * 10.0 + v.z;"), 432);
+    assert.equal(main("vec3 v = vec3(1.0, 2.0, 3.0); v.zx = vec2(7.0, 8.0); return v.x * 100.0 + v.y * 10.0 + v.z;"), 827);
+    assert.equal(main("vec3 v = vec3(1.0); v.xy += vec2(1.0, 2.0); return v.x * 10.0 + v.y;"), 23);
+    assert.equal(main("vec5<f32> s = vec5(1.0, 2.0, 3.0, 4.0, 5.0); vec2 t = s.wx; return t.x * 10.0 + t.y;"), 41);
+  });
+
+  it("runs while loops and for loops with empty parts", () => {
+    assert.equal(main("i32 n = 27; i32 steps = 0; while (n > 1) { n = n % 2 == 0 ? n / 2 : n * 3 + 1; steps++; } return float(steps);"), 111);
+    assert.equal(main("i32 i = 0; for (;;) { i++; if (i == 5) { break; } } for (; i < 8;) { i++; } return float(i);"), 8);
+    assert.equal(main("i32 s = 0; while (true) { s++; } return float(s);"), 8388608);
+  });
+
+  it("computes the new builtins", () => {
+    assert.equal(value("round(2.5) + round(-2.5) + round(0.4)"), 1);
+    assert.equal(value("trunc(-1.7) + trunc(1.7)"), 0);
+    assert.equal(value("mod(-1.0, 3.0)"), 2);
+    assert.equal(value("smoothstep(0.0, 2.0, 1.0)"), 0.5);
+    assert.equal(value("inversesqrt(4.0)"), 0.5);
+    assert.equal(value("degrees(radians(90.0))"), 90);
+    assert.equal(main("vec3 c = cross(vec3(1.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0)); return c.z;"), 1);
+    assert.equal(main("vec2 r = reflect(vec2(1.0, -1.0), vec2(0.0, 1.0)); return r.x * 10.0 + r.y;"), 11);
+    assert.equal(main("vec2 r = round(vec2(1.4, 1.6)); return r.x * 10.0 + r.y;"), 12);
+  });
+});
+
+describe("CPU: closure kernel", () => {
+  it("agrees with the generated kernel on inputs, interpolates, functions and every output item", () => {
+    const script = parseCode(`
+      vec2 spin(vec2 p, i32 n) { for (i32 k = 0; k < n; k++) { p = p.yx * vec2(-1.0, 1.0); } return p; }
+      f32[4, 3] (f32[4, 3] a, u16[6] b) {
+        ivec2 c = @a.coords;
+        vec2 p = spin(vec2(@a, float(c.y)), c.x);
+        i32 seen[2];
+        seen[thread % 2] += 1;
+        i32 j = @a.coords_index(ivec2(c.y, c.x));
+        ivec1 q = @b.index_coords(5);
+        return p.x + p.y * 10.0 + float(@b.access_index(thread)) + float(seen[0] - seen[1]) + float(j) + float(q.x);
+      }`);
+    const inputs = {
+      a: { d: new Float32Array(12).map((_, i) => i * 1.5), m: 11, s: [4, 3], t: [3, 1] },
+      b: { d: new Uint16Array([1, 2, 65535, 4, 5, 6]), m: 5, s: [6], t: [1] },
+    };
+    const generated: number[] = [];
+    const closures: number[] = [];
+    kernel(compileCPU(script))(inputs, generated, 0, 12);
+    closureKernel(script)(inputs, closures, 0, 12);
+    assert.equal(generated.length, 12);
+    assert.deepEqual(closures, generated);
+    // a range of items, as a worker computes it
+    const part: number[] = [];
+    closureKernel(script)(inputs, part, 5, 9);
+    assert.deepEqual(part, generated.slice(5, 9));
   });
 });

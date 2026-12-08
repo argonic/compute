@@ -11,12 +11,16 @@ export interface IKernelInput {
 interface IWorker {
   post(message: object): void;
   terminate(): void;
+  /** Node.js: lets the process exit while the worker has nothing to do (no-op in browsers). */
+  busy(on: boolean): void;
+  /** Requests sent and not answered yet. */
+  load: number;
 }
 
 interface IReply {
   id: number;
   out?: TypedArray;
-  error?: string;
+  error?: string | Error;
 }
 
 /**
@@ -68,25 +72,37 @@ function nodeModule(name: string): Promise<any> {
 }
 
 let pool: IWorker[] = [];
+let spawning: Promise<void> | null = null;
 let ids = 0;
-const pending = new Map<number, { resolve: (reply: IReply) => void; reject: (error: Error) => void }>();
+const pending = new Map<number, { worker: IWorker; resolve: (reply: IReply) => void; reject: (error: Error) => void }>();
 
 function settle(reply: IReply) {
   const request = pending.get(reply.id);
   if (request) {
     pending.delete(reply.id);
+    done(request.worker);
     if (reply.error) {
-      request.reject(new Error(reply.error));
+      request.reject(new Error(String(reply.error)));
     } else {
       request.resolve(reply);
     }
   }
 }
 
+function done(worker: IWorker) {
+  worker.load -= 1;
+  if (worker.load === 0) {
+    worker.busy(false);
+  }
+}
+
 function failAll(error: unknown) {
   const requests = [...pending.values()];
   pending.clear();
-  requests.forEach((r) => r.reject(error instanceof Error ? error : new Error(String(error))));
+  requests.forEach((r) => {
+    done(r.worker);
+    r.reject(error instanceof Error ? error : new Error(String(error)));
+  });
 }
 
 async function spawn(): Promise<IWorker> {
@@ -94,23 +110,41 @@ async function spawn(): Promise<IWorker> {
   if (isNode()) {
     const { Worker } = await nodeModule("worker_threads");
     const worker = new Worker(code, { eval: true });
-    // Idle workers do not keep the process alive.
-    worker.unref();
+    const handle: IWorker = {
+      post: (m) => worker.postMessage(m),
+      terminate: () => worker.terminate(),
+      busy: (on) => (on ? worker.ref() : worker.unref()),
+      load: 0,
+    };
     worker.on("message", settle);
-    worker.on("error", failAll);
-    return { post: (m) => worker.postMessage(m), terminate: () => worker.terminate() };
+    // an error ends the worker: it leaves the pool (a new one starts when needed)
+    worker.on("error", (e: unknown) => {
+      pool = pool.filter((w) => w !== handle);
+      failAll(e);
+    });
+    // A worker keeps the process alive only while it has work (unref after the listeners: adding a "message" listener
+    // refs the worker again).
+    worker.unref();
+    return handle;
   }
   const url = URL.createObjectURL(new Blob([code], { type: "text/javascript" }));
   const worker = new Worker(url);
-  worker.onmessage = (e) => settle(e.data);
-  worker.onerror = (e) => failAll(new Error(e.message || "Worker error"));
-  return {
+  const handle: IWorker = {
     post: (m) => worker.postMessage(m),
     terminate: () => {
       worker.terminate();
       URL.revokeObjectURL(url);
     },
+    busy: () => undefined,
+    load: 0,
   };
+  worker.onmessage = (e) => settle(e.data);
+  worker.onerror = (e) => {
+    handle.terminate();
+    pool = pool.filter((w) => w !== handle);
+    failAll(new Error(e.message || "Worker error"));
+  };
+  return handle;
 }
 
 /** The number of logical cores. */
@@ -125,28 +159,97 @@ export async function cores(): Promise<number> {
   return 1;
 }
 
-/** Stops the workers (new ones start when needed). */
+/** Stops the workers and frees their shared memory (new ones start when needed). */
 export function terminateWorkers() {
   pool.forEach((w) => w.terminate());
   pool = [];
+  arenas.length = 0;
+  stale = false;
   failAll(new Error("The workers were terminated"));
 }
 
 function request(worker: IWorker, message: object): Promise<IReply> {
   const id = ++ids;
   return new Promise((resolve, reject) => {
-    pending.set(id, { resolve, reject });
+    pending.set(id, { worker, resolve, reject });
+    worker.load += 1;
+    if (worker.load === 1) {
+      worker.busy(true);
+    }
     worker.post({ ...message, id });
   });
 }
 
-/** Copies a typed array into shared memory. */
-function share<T extends TypedArray>(data: T): T {
-  const C = data.constructor as new (buffer: SharedArrayBuffer) => T;
-  const copy = new C(new SharedArrayBuffer(data.byteLength));
-  copy.set(data as never);
-  return copy;
+async function grow(threads: number) {
+  while (pool.length < threads) {
+    // one spawner at a time, so that concurrent runs do not start more workers than they need
+    if (!spawning) {
+      spawning = spawn().then((w) => {
+        pool.push(w);
+      }).finally(() => {
+        spawning = null;
+      });
+    }
+    await spawning;
+  }
 }
+
+/*
+ * Shared memory. A worker frees the shared buffers it has received only when its own heap is collected, which an idle
+ * worker rarely does: a new buffer for every run would pile up. Runs therefore borrow their inputs and output from a
+ * few buffers (arenas) that are reused. When one has to be dropped (a larger run, too many spare ones), the workers are
+ * replaced once no run is using them, which frees what they hold.
+ */
+const arenas: SharedArrayBuffer[] = [];
+const MAX_SPARE_ARENAS = 4;
+let stale = false;
+let running = 0;
+
+/** Arena sizes are 2^k or 3 * 2^(k-2) bytes (at least 64 KiB): at most a third unused, and few distinct sizes. */
+function arenaSize(bytes: number) {
+  let size = 65536;
+  while (size < bytes) {
+    size *= 2;
+  }
+  return size > 65536 && size * 0.75 >= bytes ? size * 0.75 : size;
+}
+
+/** The smallest spare arena of at least `bytes`, or a new one (spare arenas too small for it are dropped). */
+function borrow(bytes: number): SharedArrayBuffer {
+  let best = -1;
+  arenas.forEach((a, i) => {
+    if (a.byteLength >= bytes && (best < 0 || a.byteLength < arenas[best].byteLength)) {
+      best = i;
+    }
+  });
+  if (best >= 0) {
+    return arenas.splice(best, 1)[0];
+  }
+  if (arenas.length > 0) {
+    arenas.length = 0;
+    stale = true;
+  }
+  return new SharedArrayBuffer(arenaSize(bytes));
+}
+
+function giveBack(arena: SharedArrayBuffer) {
+  arenas.push(arena);
+  if (arenas.length > MAX_SPARE_ARENAS) {
+    arenas.sort((a, b) => b.byteLength - a.byteLength).length = MAX_SPARE_ARENAS;
+    stale = true;
+  }
+}
+
+/** Replaces the workers once nothing runs, when they may hold dropped arenas. */
+function recycle() {
+  if (stale && running === 0 && pending.size === 0) {
+    stale = false;
+    pool.forEach((w) => w.terminate());
+    pool = [];
+  }
+}
+
+const align = (bytes: number) => Math.ceil(bytes / 8) * 8;
 
 /**
  * Runs a kernel source (see compileCPU) over `length` output items split between `threads` workers. Inputs and
@@ -159,26 +262,59 @@ export async function parallel(
   length: number,
   threads: number,
 ): Promise<TypedArray> {
-  while (pool.length < threads) {
-    pool.push(await spawn());
+  running += 1;
+  let arena: SharedArrayBuffer | null = null;
+  try {
+    await grow(threads);
+    const shared = typeof SharedArrayBuffer !== "undefined" && (isNode() || !!g.crossOriginIsolated);
+    const names = Object.keys(inputs);
+    names.forEach((name) => {
+      if (!ArrayBuffer.isView(inputs[name].d)) {
+        throw new Error(`The input "${name}" is not a typed array`);
+      }
+    });
+    let sent: { [name: string]: IKernelInput } = inputs;
+    let out: TypedArray | null = null;
+    if (shared) {
+      const bytes = names.reduce((sum, name) => sum + align(inputs[name].d.byteLength), align(length * C.BYTES_PER_ELEMENT));
+      arena = borrow(bytes);
+      let offset = 0;
+      sent = {};
+      names.forEach((name) => {
+        const d = inputs[name].d;
+        const view = new (d.constructor as TypedArrayConstructor)(arena as unknown as ArrayBuffer, offset, d.length);
+        view.set(d as never);
+        sent[name] = { ...inputs[name], d: view };
+        offset += align(d.byteLength);
+      });
+      out = new C(arena as unknown as ArrayBuffer, offset, length);
+    }
+    const chunk = Math.ceil(length / threads);
+    // wait for every worker, even when one fails, so that none still writes into the arena once it is given back
+    const replies = await Promise.all(pool.slice(0, threads).map((worker, i) => {
+      const start = i * chunk;
+      const end = Math.min(length, start + chunk);
+      return start < end ? request(worker, { source, inputs: sent, start, end, type: C.name, out }).catch((error: Error): IReply => ({ id: 0, error })) : null;
+    }));
+    const failed = replies.find((r) => r && r.error);
+    if (failed) {
+      // a failed worker may have failed the others' requests while they still write: the arena is not reused
+      arena = null;
+      stale = true;
+      throw failed.error;
+    }
+    const result = new C(length);
+    if (out) {
+      result.set(out as never);
+    } else {
+      replies.forEach((reply, i) => reply && reply.out && result.set(reply.out as never, i * chunk));
+    }
+    return result;
+  } finally {
+    running -= 1;
+    if (arena) {
+      giveBack(arena);
+    }
+    recycle();
   }
-  const shared = typeof SharedArrayBuffer !== "undefined" && (isNode() || !!g.crossOriginIsolated);
-  const sent: { [name: string]: IKernelInput } = {};
-  Object.keys(inputs).forEach((name) => {
-    sent[name] = shared ? { ...inputs[name], d: share(inputs[name].d) } : inputs[name];
-  });
-  const out = shared ? new C(new SharedArrayBuffer(length * C.BYTES_PER_ELEMENT) as unknown as ArrayBuffer) : null;
-  const chunk = Math.ceil(length / threads);
-  const replies = await Promise.all(pool.slice(0, threads).map((worker, i) => {
-    const start = i * chunk;
-    const end = Math.min(length, start + chunk);
-    return start < end ? request(worker, { source, inputs: sent, start, end, type: C.name, out }) : null;
-  }));
-  const result = new C(length);
-  if (out) {
-    result.set(out);
-  } else {
-    replies.forEach((reply, i) => reply && reply.out && result.set(reply.out as never, i * chunk));
-  }
-  return result;
 }

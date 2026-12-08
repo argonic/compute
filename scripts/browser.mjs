@@ -105,7 +105,7 @@ try {
         "--ignore-gpu-blocklist",
         `--user-data-dir=${path.join(dir, "profile")}`,
         `http://127.0.0.1:${server.address().port}/`,
-      ], { stdio: "ignore" });
+      ], { stdio: "ignore", detached: process.platform !== "win32" });
       child.on("exit", () => reject(new Error("Chrome exited before the results")));
     });
   });
@@ -120,11 +120,16 @@ try {
   if (child && child.exitCode === null) {
     child.removeAllListeners("exit");
     const exited = new Promise((resolve) => child.on("exit", resolve));
-    child.kill("SIGKILL");
+    // the whole process group: Chrome's helper processes would otherwise keep writing into the profile
+    if (process.platform === "win32") {
+      child.kill("SIGKILL");
+    } else {
+      process.kill(-child.pid, "SIGKILL");
+    }
     await exited;
   }
   if (server) {
     server.close();
   }
-  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
+  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
 }

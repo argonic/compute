@@ -426,7 +426,8 @@ Execute the compute kernel (WebGL 2, WebGL or the CPU) and returns a TypedArray
 * `backend`: the only GPU backend to use: `"webgl2"` or `"webgl"` (`"webgpu"` needs `runAsync`)
 * `threads`: CPU threads of `runAsync` for transpiled programs; every core by default for outputs of 65536 items or
   more, else 1. Where workers cannot start (or eval is forbidden), the calling thread runs the kernel, and the profile
-  says why
+  says why. In Node.js (and cross-origin isolated pages) inputs and output go through shared memory that is reused from
+  one run to the next; idle workers do not keep a Node.js process alive
 
 | runtime | explanation |
 |---------|-------|
@@ -463,8 +464,8 @@ entry point (the `webgpu` package's `create([])`). `undefined` restores the brow
 ____
 #### `Compute.release(): void;`
 
-Loses the shared WebGL contexts, destroys the WebGPU device, stops the workers and empties the shader and kernel caches.
-Everything is created again when needed.
+Loses the shared WebGL contexts, destroys the WebGPU device, stops the workers (freeing their shared memory) and empties
+the shader and kernel caches. Everything is created again when needed.
 
 ## Tensor metadata
 A call with `Compute.tensor(Float32Array, [2, 3, 5])` would compute the following values :
